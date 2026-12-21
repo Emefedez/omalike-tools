@@ -822,6 +822,8 @@ static void WriteTPFanIni(int activeVal, int manSpeed) {
 
 static int g_fanLevel = 4; // 0..7 manual level displayed in Fans submenu
 
+static void ShowNativeToast(const wchar_t* title, const wchar_t* msg, COLORREF tone, int durationMs);
+
 static void SetFanLevel(int level) {
     if (level < 0) level = 0;
     if (level > 7) level = 7;
@@ -832,7 +834,10 @@ static void SetFanLevel(int level) {
     if (h) {
         wchar_t s[8];
         wsprintfW(s, L"%d", level);
-        PostMessageW(h, WM_COMMAND, 5005, 0); // Manual mode
+        if (!PostMessageW(h, WM_COMMAND, 5005, 0) && GetLastError() == ERROR_ACCESS_DENIED) {
+            ShowNativeToast(L"TPFanCtrl2 (UIPI)", L"Blocked by elevation \u2014 use Control \u2192 Restart as Admin", COL_CRIT, 3200);
+            return;
+        }
         HWND hRadio = GetDlgItem(h, 8302);
         if (hRadio) {
             SendMessageW(hRadio, BM_SETCHECK, BST_CHECKED, 0);
@@ -851,19 +856,23 @@ static void SetFanMode(const char* mode) {
     if (strcmp(mode, "bios") == 0) {
         g_ctrlFanMode = 0;
         WriteTPFanIni(0, -1);
-        if (h) PostMessageW(h, WM_COMMAND, 5001, 0);
+        if (h && !PostMessageW(h, WM_COMMAND, 5001, 0) && GetLastError() == ERROR_ACCESS_DENIED)
+            ShowNativeToast(L"TPFanCtrl2 (UIPI)", L"Blocked by elevation \u2014 use Control \u2192 Restart as Admin", COL_CRIT, 3200);
     } else if (strcmp(mode, "auto") == 0 || strcmp(mode, "smart") == 0) {
         g_ctrlFanMode = 1;
         WriteTPFanIni(2, -1);
-        if (h) PostMessageW(h, WM_COMMAND, 5002, 0);
+        if (h && !PostMessageW(h, WM_COMMAND, 5002, 0) && GetLastError() == ERROR_ACCESS_DENIED)
+            ShowNativeToast(L"TPFanCtrl2 (UIPI)", L"Blocked by elevation \u2014 use Control \u2192 Restart as Admin", COL_CRIT, 3200);
     } else if (strcmp(mode, "smart1") == 0 || strcmp(mode, "quiet") == 0) {
         g_ctrlFanMode = 2;
         WriteTPFanIni(2, 1);
-        if (h) PostMessageW(h, WM_COMMAND, 5003, 0);
+        if (h && !PostMessageW(h, WM_COMMAND, 5003, 0) && GetLastError() == ERROR_ACCESS_DENIED)
+            ShowNativeToast(L"TPFanCtrl2 (UIPI)", L"Blocked by elevation \u2014 use Control \u2192 Restart as Admin", COL_CRIT, 3200);
     } else if (strcmp(mode, "cool") == 0) {
         g_ctrlFanMode = 3;
         WriteTPFanIni(2, 4);
-        if (h) PostMessageW(h, WM_COMMAND, 5004, 0);
+        if (h && !PostMessageW(h, WM_COMMAND, 5004, 0) && GetLastError() == ERROR_ACCESS_DENIED)
+            ShowNativeToast(L"TPFanCtrl2 (UIPI)", L"Blocked by elevation \u2014 use Control \u2192 Restart as Admin", COL_CRIT, 3200);
     } else if (strcmp(mode, "max") == 0) {
         SetFanLevel(7);
     }
