@@ -146,6 +146,26 @@ switch ($Action.ToLowerInvariant()) {
         if (Test-Path $RemindersFile) { Remove-Item -Force -Path $RemindersFile }
         Write-Host 'Cleared saved reminders list.' -ForegroundColor Green
     }
+    'force-close' {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinFg {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+        $hwnd = [WinFg]::GetForegroundWindow()
+        if ($hwnd -eq [IntPtr]::Zero) { exit 0 }
+        [uint32]$procId = 0
+        [void][WinFg]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+        if ($procId -le 4) { exit 0 }
+        $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if (-not $proc) { exit 0 }
+        $protected = @('explorer','dwm','csrss','winlogon','wininit','services','lsass','smss','glazewm','glazewm-watcher','omarchy-shell','AltSnap')
+        if ($protected -contains $proc.ProcessName) { exit 0 }
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+    }
     default {
         Write-Warning "Unknown action: $Action"
         exit 2
