@@ -4,6 +4,23 @@ Lightweight, native Win32 C desktop shell, extension host, and ThinkPad T480s he
 
 Split out from `omarchy-setup` so the setup repo stays focused on installers, dotfiles, and manifests while `omalike-tools` holds the standalone tools.
 
+## Screenshots
+
+### Top Bar (`omarchy-shell.exe`, native Win32 C)
+![Top Bar](screenshots/topbar.png)
+
+### Desktop (GlazeWM tiling + native Top Bar)
+![Desktop](screenshots/desktop.png)
+
+### Full-Screen Multi-Workspace Exposé (`Win+Space` / `Win+Alt+Tab`)
+![Exposé](screenshots/expose.png)
+
+### T480s Control (`Win+Shift+O` / `☰` / `⚙`)
+![T480s Control](screenshots/control.png)
+
+### Terminal Switcher (`Win+Alt+Enter`)
+![Terminal Switcher](screenshots/term-switcher.png)
+
 ## Layout
 
 ```text
