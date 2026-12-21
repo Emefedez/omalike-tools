@@ -2349,7 +2349,7 @@ enum {
     ACT_TRANSP, ACT_FOCUSLOCK, ACT_EXPOSE,
     ACT_TERM_SWITCH, ACT_TABACRITTY,
     ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
-    ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL,
+    ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS,
     ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
     ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON,
     ACT_LOCK, ACT_SLEEP, ACT_RESTART, ACT_POWEROFF,
@@ -2359,25 +2359,24 @@ enum {
 static const CtrlItem g_pagePower[] = {
     { L"1", L"Power Saver",      L"quiet",   -1, ACT_PWR_SAVER },
     { L"2", L"Balanced",         L"default", -1, ACT_PWR_BAL },
-    { L"3", L"High Performance", L"max",     -1, ACT_PWR_HIGH }
+    { L"3", L"High Performance", L"max",     -1, ACT_PWR_HIGH },
+    { L"4", L"Lock",             L"Win+L",   -1, ACT_LOCK },
+    { L"5", L"Suspend",          L"sleep",   -1, ACT_SLEEP }
 };
 static const CtrlItem g_pageFans[] = {
-    { L"1", L"BIOS (Auto)",       L"EC",     -1, ACT_FAN_BIOS },
-    { L"2", L"Smart",             L"curve",  -1, ACT_FAN_AUTO },
-    { L"3", L"Smart 1 (Quiet)",   L"mode 1", -1, ACT_FAN_QUIET },
-    { L"4", L"Smart 2 (Cool)",    L"mode 2", -1, ACT_FAN_COOL },
-    { L"5", L"Manual Level -1",   L"0..7",   -1, ACT_FAN_LVL_DN },
-    { L"6", L"Manual Level +1",   L"0..7",   -1, ACT_FAN_LVL_UP },
-    { L"7", L"Max (Level 7)",     L"full",   -1, ACT_FAN_MAX },
-    { L"8", L"Open TPFanCtrl2",   L"app",    -1, ACT_FAN_APP },
-    { L"9", L"ThrottleStop",      L"CPU",    -1, ACT_THROTTLE }
+    { L"1", L"BIOS (Auto)",     L"EC",     -1, ACT_FAN_BIOS },
+    { L"2", L"Smart",           L"curve",  -1, ACT_FAN_AUTO },
+    { L"3", L"Smart 1 (Quiet)", L"mode 1", -1, ACT_FAN_QUIET },
+    { L"4", L"Smart 2 (Cool)",  L"mode 2", -1, ACT_FAN_COOL },
+    { L"5", L"Max (Level 7)",   L"full",   -1, ACT_FAN_MAX },
+    { L"6", L"Open TPFanCtrl2", L"app",    -1, ACT_FAN_APP },
+    { L"7", L"ThrottleStop",    L"CPU",    -1, ACT_THROTTLE }
 };
 static const CtrlItem g_pageDisplay[] = {
-    { L"1", L"Brightness +10%", L"WMI",      -1, ACT_BRI_UP },
-    { L"2", L"Brightness -10%", L"WMI",      -1, ACT_BRI_DN },
-    { L"3", L"Night Light",     L"settings", -1, ACT_NIGHT },
-    { L"4", L"Monitor panel",   L"slider",   -1, ACT_MON_PANEL },
-    { L"5", L"Transparency",    L"toggle",   -1, ACT_TRANSP }
+    { L"1", L"Brightness & Monitor", L"slider",   -1, ACT_MON_PANEL },
+    { L"2", L"Night Light",          L"settings", -1, ACT_NIGHT },
+    { L"3", L"Transparency",         L"toggle",   -1, ACT_TRANSP },
+    { L"4", L"Display Settings",     L"system",   -1, ACT_DISPLAY_SETTINGS }
 };
 static const CtrlItem g_pageApps[] = {
     { L"1", L"All Apps",          L"expose",        -1, ACT_EXPOSE },
@@ -2389,10 +2388,8 @@ static const CtrlItem g_pageSystem[] = {
     { L"1", L"Toggle Taskbar",  L"Win+B", -1, ACT_TASKBAR },
     { L"2", L"Disable Vantage", L"Admin", -1, ACT_VANTAGE_OFF },
     { L"3", L"Restore Vantage", L"Admin", -1, ACT_VANTAGE_ON },
-    { L"4", L"Lock",            L"Win+L", -1, ACT_LOCK },
-    { L"5", L"Suspend",         L"sleep", -1, ACT_SLEEP },
-    { L"6", L"Restart",         L"now",   -1, ACT_RESTART },
-    { L"7", L"Power off",       L"now",   -1, ACT_POWEROFF }
+    { L"4", L"Restart",         L"now",   -1, ACT_RESTART },
+    { L"5", L"Power off",       L"now",   -1, ACT_POWEROFF }
 };
 static const CtrlItem g_pageTools[] = {
     { L"1", L"Terminal Switcher", L"", -1, ACT_TOOL_TERM },
@@ -2403,11 +2400,11 @@ static const CtrlItem g_pageTools[] = {
 };
 
 static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
-    { L"1", L"Power",   L"Power profile",              g_pagePower,   3 },
-    { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    9 },
-    { L"3", L"Display", L"Display & brightness",       g_pageDisplay, 5 },
+    { L"1", L"Power",   L"Power & Session",            g_pagePower,   5 },
+    { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    7 },
+    { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 4 },
     { L"4", L"Apps",    L"Apps & Terminal",            g_pageApps,    4 },
-    { L"5", L"System",  L"System & Session",           g_pageSystem,  7 },
+    { L"5", L"System",  L"System & Services",          g_pageSystem,  5 },
     { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   5 }
 };
 
@@ -2544,6 +2541,7 @@ static void RunControlAction(int act) {
         case ACT_BRI_DN:      AdjustBrightness(-10); break;
         case ACT_NIGHT:       ShellOpen(L"ms-settings:nightlight", NULL, NULL); break;
         case ACT_MON_PANEL:   RunPsHidden(L"monitor-panel.ps1", L""); break;
+        case ACT_DISPLAY_SETTINGS: ShellOpen(L"ms-settings:display", NULL, NULL); break;
         case ACT_FAN_BIOS:    SetFanMode("bios"); break;
         case ACT_FAN_AUTO:    SetFanMode("auto"); break;
         case ACT_FAN_QUIET:   SetFanMode("quiet"); break;
