@@ -2866,15 +2866,19 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
         int volSegW = g_volTxtW + Px(12);
         int dotSz = Px(6);
         int netSegW = Px(7) + dotSz + Px(4) + g_netTxtW + Px(7);
-        int stripW = Px(4) + mediaW + Px(1) + volSegW + Px(1) + netSegW + Px(2);
+        int pillGap = Px(6);
+        int audioPillW = Px(4) + mediaW + Px(1) + volSegW + Px(2);
+        int netPillW = netSegW + Px(2);
+        int stripW = audioPillW + pillGap + netPillW;
 
         if (rx - stripW > g_rcApps.right + Px(12)) {
             int sTop = Px(3);
             int sBot = h - Px(3);
-            RECT sr = { rx - stripW, sTop, rx, sBot };
+            RECT netPill = { rx - netPillW, sTop, rx, sBot };
+            RECT sr = { netPill.left - pillGap - audioPillW, sTop, netPill.left - pillGap, sBot };
             g_rcStrip = sr;
 
-            // Single Tokyo Night container pill
+            // Pill 1: Media + Master Volume (separate from Network/WARP)
             FillRect(hdc, &sr, g_brCard);
             {
                 HPEN oldP = (HPEN)SelectObject(hdc, g_quickVisible ? g_penAccent : g_penBorder);
@@ -2952,8 +2956,8 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
                 SelectObject(hdc, oldP);
             }
 
-            // 2) Master Volume section (wheel ±4%, left-click mute, right-click flyout)
-            RECT rVol = { div1X + 1, 0, div1X + 1 + volSegW, h };
+            // 2) Master Volume section (wheel ±4%, left-click mute, right-click audio flyout)
+            RECT rVol = { div1X + 1, 0, sr.right - 1, h };
             g_rcTopVol = rVol;
             if (hKind == HOV_VOL) {
                 RECT hr = { rVol.left, sTop + 1, rVol.right, sBot - 1 };
@@ -2962,25 +2966,20 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
             COLORREF volCol = g_volMuted ? COL_CRIT : ((hKind == HOV_VOL) ? COL_CYAN : COL_FG);
             DrawTextCellFastSz(hdc, g_volTxt, volLen, g_volTxtW, barCy, &rVol, volCol, DT_CENTER);
 
-            // Divider 2
-            int div2X = rVol.right;
+            // Pill 2: Network + Cloudflare WARP (independent pill right of Audio/Media)
+            RECT rNet = { netPill.left, 0, netPill.right, h };
+            g_rcTopNet = rNet;
+            FillRect(hdc, &netPill, (hKind == HOV_NET) ? g_brHover : g_brCard);
             {
-                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
-                MoveToEx(hdc, div2X, sTop + Px(3), NULL);
-                LineTo(hdc, div2X, sBot - Px(3));
+                HPEN oldP = (HPEN)SelectObject(hdc, (hKind == HOV_NET) ? g_penAccent : g_penBorder);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, netPill.left, netPill.top, netPill.right, netPill.bottom);
+                SelectObject(hdc, oldBr);
                 SelectObject(hdc, oldP);
             }
 
-            // 3) Network + Cloudflare WARP section (left-click flyout, right-click quick toggle)
-            RECT rNet = { div2X + 1, 0, sr.right - 1, h };
-            g_rcTopNet = rNet;
-            if (hKind == HOV_NET || g_quickVisible) {
-                RECT hr = { rNet.left, sTop + 1, rNet.right, sBot - 1 };
-                FillRect(hdc, &hr, g_quickVisible ? g_brSel : g_brHover);
-            }
-
             COLORREF dotCol = COL_MUTED;
-            COLORREF lblCol = (hKind == HOV_NET || g_quickVisible) ? COL_FG : COL_MUTED2;
+            COLORREF lblCol = (hKind == HOV_NET) ? COL_FG : COL_MUTED2;
             if (warpBusy) {
                 dotCol = COL_ACCENT;
                 lblCol = COL_ACCENT;
@@ -3311,7 +3310,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (strcmp(id, "vol") == 0) {
                 ToggleQuickFlyout();
             } else if (strcmp(id, "net") == 0) {
-                ToggleWarpAsync();
+                ShellOpen(L"ms-settings:network-wifi", NULL, NULL);
             }
             return 0;
         }
@@ -3338,7 +3337,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (strcmp(id, "vol") == 0) {
                 AudioToggleMute();
             } else if (strcmp(id, "net") == 0) {
-                ToggleQuickFlyout();
+                ToggleWarpAsync();
             } else if (strcmp(id, "focus") == 0) {
                 int locked = 0;
                 EnterCriticalSection(&g_stateLock);
