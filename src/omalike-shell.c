@@ -4019,11 +4019,55 @@ static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
     if (cmd) ExecuteToolsMenuCmd(cmd);
 }
 
+static HWINEVENTHOOK g_fgHook = NULL;
+
+static int IsPointInTaskbar(POINT pt) {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (tray) {
+        RECT r;
+        if (GetWindowRect(tray, &r) && PtInRect(&r, pt)) return 1;
+    }
+    HWND sec = NULL;
+    while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+        RECT r;
+        if (GetWindowRect(sec, &r) && PtInRect(&r, pt)) return 1;
+    }
+    return 0;
+}
+
+static void CALLBACK TaskbarJumpWinEventProc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
+                                             LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
+    (void)hHook; (void)idObject; (void)idChild; (void)dwEventThread; (void)dwmsEventTime;
+    if (event != EVENT_SYSTEM_FOREGROUND || !hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+    POINT pt;
+    if (!GetCursorPos(&pt) || !IsPointInTaskbar(pt)) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) return;
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) > 0) {
+        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"Progman") == 0 ||
+            wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) return;
+    }
+    RECT r;
+    if (!GetWindowRect(hwnd, &r)) return;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 80 || h < 60) return;
+    SetCursorPos(r.left + w / 2, r.top + h / 2);
+}
+
 static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             RegisterAppBar(hwnd);
             AddClipboardFormatListener(hwnd);
+            g_fgHook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                NULL, TaskbarJumpWinEventProc, 0, 0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             SYSTEM_POWER_STATUS sps;
             int onBat = (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0) ? 1 : 0;
             g_statsTimerOnBat = onBat;
@@ -4355,6 +4399,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
 
         case WM_DESTROY:
+            if (g_fgHook) { UnhookWinEvent(g_fgHook); g_fgHook = NULL; }
             RemoveClipboardFormatListener(hwnd);
             KillTimer(hwnd, TIMER_STATS);
             KillTimer(hwnd, TIMER_HOTBAR);
