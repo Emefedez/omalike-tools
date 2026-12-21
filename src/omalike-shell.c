@@ -111,6 +111,7 @@ typedef struct {
 } BackBuf;
 
 static BackBuf g_bbBar = {0};
+static int g_barDirty = 1;
 static BackBuf g_bbCtrl = {0};
 static BackBuf g_bbExp = {0};
 static BackBuf g_bbTerm = {0};
@@ -188,10 +189,10 @@ static void TrimWorkingSet(void) {
 // ---------------- Data Structures ----------------
 #define MAX_WS 24
 #define MAX_WINS 128
-#define MAX_WS_WINS 48
+#define MAX_WS_WINS 32
 
 typedef struct {
-    wchar_t name[32];
+    wchar_t name[16];
     int hasFocus;
     int isDisplayed;
     int isScratch;
@@ -199,12 +200,12 @@ typedef struct {
 } WorkspaceInfo;
 
 typedef struct {
-    char id[64];
+    char id[40];
     HWND hwnd;
     DWORD pid;
-    wchar_t procName[64];
-    wchar_t title[256];
-    wchar_t wsName[32];
+    wchar_t procName[40];
+    wchar_t title[128];
+    wchar_t wsName[16];
     int hasFocus;
     int isMinimized;
     HICON hIcon;
@@ -212,7 +213,7 @@ typedef struct {
 } WinItem;
 
 typedef struct {
-    wchar_t name[32];
+    wchar_t name[16];
     int hasFocus;
     int isDisplayed;
     int winCount;
@@ -221,7 +222,7 @@ typedef struct {
 } WorkspaceGroup;
 
 typedef struct {
-    wchar_t procName[64];
+    wchar_t procName[40];
     HICON hIcon;
 } IconCacheEntry;
 
@@ -328,12 +329,17 @@ static WinItem g_wsWins[MAX_WINS];
 static int g_wsWinCount = 0;
 static volatile LONG g_wsWinsFresh = 0;
 
+static void InvalidateTopBar(void) {
+    g_barDirty = 1;
+    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+}
+
 static WorkspaceGroup g_wsGroups[MAX_WS];
 static int g_wsGroupCount = 0;
-static WorkspaceGroup g_filtGroups[MAX_WS];
+static WorkspaceGroup* g_filtGroups = NULL;
 static int g_filtGroupCount = 0;
 
-static WinItem g_allWins[MAX_WINS];
+static WinItem* g_allWins = NULL;
 static int g_allWinCount = 0;
 typedef struct {
     int rowType;    // 0 = single window, 1 = group header, 2 = indented child window
@@ -341,15 +347,40 @@ typedef struct {
     int isExpanded; // whether group is expanded (for rowType == 1)
 } CompactRowMeta;
 
-static WinItem g_filtWins[MAX_WINS];
-static CompactRowMeta g_filtMeta[MAX_WINS];
+static WinItem* g_filtWins = NULL;
+static CompactRowMeta* g_filtMeta = NULL;
 static int g_filtWinCount = 0;
-static wchar_t g_expExpandedProcs[16][64];
+static wchar_t g_expExpandedProcs[16][40];
 static int g_expExpandedCount = 0;
 static int g_expDragActive = 0;
 static int g_expDragStartIdx = -1;
-static IconCacheEntry g_iconCache[128];
+static IconCacheEntry g_iconCache[64];
 static int g_iconCacheCount = 0;
+
+static void EnsureExposeBuffers(void) {
+    if (!g_filtGroups) g_filtGroups = (WorkspaceGroup*)calloc(MAX_WS, sizeof(WorkspaceGroup));
+    if (!g_allWins) g_allWins = (WinItem*)calloc(MAX_WINS, sizeof(WinItem));
+    if (!g_filtWins) g_filtWins = (WinItem*)calloc(MAX_WINS, sizeof(WinItem));
+    if (!g_filtMeta) g_filtMeta = (CompactRowMeta*)calloc(MAX_WINS, sizeof(CompactRowMeta));
+}
+
+static void FreeExposeBuffers(void) {
+    for (int i = 0; i < g_iconCacheCount; i++) {
+        if (g_iconCache[i].hIcon) {
+            DestroyIcon(g_iconCache[i].hIcon);
+            g_iconCache[i].hIcon = NULL;
+        }
+    }
+    g_iconCacheCount = 0;
+    if (g_filtGroups) { free(g_filtGroups); g_filtGroups = NULL; }
+    if (g_allWins) { free(g_allWins); g_allWins = NULL; }
+    if (g_filtWins) { free(g_filtWins); g_filtWins = NULL; }
+    if (g_filtMeta) { free(g_filtMeta); g_filtMeta = NULL; }
+    g_filtGroupCount = 0;
+    if (!g_allWins) return;
+    g_allWinCount = 0;
+    g_filtWinCount = 0;
+}
 static int g_expAutoShown = 0;
 static int g_expVisible = 0;
 static int g_expMode = 0; // 0 = compact right-side panel (Start Menu), 1 = full-screen multi-workspace Expose
@@ -1182,12 +1213,12 @@ static const char* ParseContainerObj(const char* p, const wchar_t* wsName, Works
             WinItem* it = &grp->wins[grp->winCount++];
             it->hIcon = NULL;
             ZeroMemory(&it->hitRect, sizeof(RECT));
-            lstrcpynA(it->id, id, 64);
+            lstrcpynA(it->id, id, 40);
             it->hwnd = (HWND)(ULONG_PTR)handleVal;
             it->pid = LookupCachedWindowPid(it->hwnd);
-            Utf8ToWide(procUtf8, -1, it->procName, 64);
-            Utf8ToWide(titleUtf8, -1, it->title, 256);
-            lstrcpynW(it->wsName, wsName, 32);
+            Utf8ToWide(procUtf8, -1, it->procName, 40);
+            Utf8ToWide(titleUtf8, -1, it->title, 128);
+            lstrcpynW(it->wsName, wsName, 16);
             it->hasFocus = hasFocus;
             it->isMinimized = isMin;
         }
@@ -1299,7 +1330,7 @@ static void ParseWorkspacesJson(const char* json) {
                 if (klen == 4 && memcmp(ks, "name", 4) == 0 && *p == '"') {
                     p = JsonUnescapeToUtf8(p + 1, nameUtf8, sizeof(nameUtf8));
                     if (*p == '"') p++;
-                    Utf8ToWide(nameUtf8, -1, grp->name, 32);
+                    Utf8ToWide(nameUtf8, -1, grp->name, 16);
                 } else if (klen == 8 && memcmp(ks, "hasFocus", 8) == 0) {
                     p = JsonReadBool(p, &hasFocus);
                 } else if (klen == 11 && memcmp(ks, "isDisplayed", 11) == 0) {
@@ -1330,7 +1361,7 @@ static void ParseWorkspacesJson(const char* json) {
 
                 // TopBar workspace list: keep scratch hidden when NOT active
                 if (count < MAX_WS && (!isScratch || hasFocus || isDisplayed)) {
-                    lstrcpynW(list[count].name, grp->name, 32);
+                    lstrcpynW(list[count].name, grp->name, 16);
                     list[count].hasFocus = hasFocus;
                     list[count].isDisplayed = isDisplayed;
                     list[count].isScratch = isScratch;
@@ -1844,26 +1875,25 @@ static void LoadBarExtFile(const wchar_t* path) {
 
 static void LoadBarExtensions(void) {
     g_extCount = 0;
-    wchar_t dir[MAX_PATH];
-    wsprintfW(dir, L"%s\\extensions", g_configDir);
-    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t pat[MAX_PATH];
+    wsprintfW(pat, L"%s\\extensions\\*", g_configDir);
 
-    const wchar_t* pats[2] = { L"*.ext", L"*.ini" };
-    for (int pi = 0; pi < 2; pi++) {
-        wchar_t pat[MAX_PATH];
-        wsprintfW(pat, L"%s\\%s", dir, pats[pi]);
-        WIN32_FIND_DATAW fd;
-        HANDLE hf = FindFirstFileW(pat, &fd);
-        if (hf != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_extCount < MAX_EXT) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(pat, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        wchar_t dir[MAX_PATH];
+        wsprintfW(dir, L"%s\\extensions", g_configDir);
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_extCount < MAX_EXT) {
+                const wchar_t* dot = wcsrchr(fd.cFileName, L'.');
+                if (dot && (_wcsicmp(dot, L".ext") == 0 || _wcsicmp(dot, L".ini") == 0)) {
                     wchar_t full[MAX_PATH];
                     wsprintfW(full, L"%s\\%s", dir, fd.cFileName);
                     LoadBarExtFile(full);
                 }
-            } while (FindNextFileW(hf, &fd));
-            FindClose(hf);
-        }
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
     }
     if (g_extCount > 1) qsort(g_exts, g_extCount, sizeof(BarExt), CmpBarExt);
 }
@@ -1999,10 +2029,20 @@ static DWORD WINAPI ExtThreadProc(LPVOID param) {
         if (anyChanged && g_hwndBar) {
             PostMessageW(g_hwndBar, WM_APP_WS_UPDATED, 0, 0);
         }
-        if (g_evExtRefresh) {
-            WaitForSingleObject(g_evExtRefresh, 1000);
-        } else {
-            Sleep(1000);
+        // Sleep exactly until the next extension is due (instead of waking every 1000ms)
+        DWORD waitMs = 60000;
+        now = GetTickCount();
+        EnterCriticalSection(&g_extLock);
+        for (int i = 0; i < g_extCount; i++) {
+            if (!g_exts[i].hasResult) { waitMs = 0; break; }
+            DWORD elapsed = now - g_exts[i].lastPoll;
+            DWORD rem = (elapsed >= g_exts[i].intervalMs) ? 0 : (g_exts[i].intervalMs - elapsed);
+            if (rem < waitMs) waitMs = rem;
+        }
+        LeaveCriticalSection(&g_extLock);
+        if (waitMs > 0) {
+            if (g_evExtRefresh) WaitForSingleObject(g_evExtRefresh, waitMs);
+            else Sleep(waitMs);
         }
     }
     return 0;
@@ -2150,11 +2190,12 @@ static void ParseHoverState(const char* id) {
 static __inline void DrawTextCellFastSz(HDC hdc, const wchar_t* text, int len, int cx, int cy, const RECT* rc, COLORREF color, UINT align) {
     if (len <= 0) return;
     SetTextColor(hdc, color);
+    int rw = rc->right - rc->left;
     int y = rc->top + ((rc->bottom - rc->top - cy) / 2);
     int x = rc->left;
-    if (align == DT_CENTER) x = rc->left + ((rc->right - rc->left - cx) / 2);
+    if (align == DT_CENTER) x = rc->left + ((rw - cx) / 2);
     else if (align == DT_RIGHT) x = rc->right - cx;
-    ExtTextOutW(hdc, x, y, ETO_CLIPPED, rc, text, (UINT)len, NULL);
+    ExtTextOutW(hdc, x, y, (cx > rw) ? ETO_CLIPPED : 0, (cx > rw) ? rc : NULL, text, (UINT)len, NULL);
 }
 
 static void PaintTopBar(HWND hwnd, HDC hdcOut) {
@@ -2164,8 +2205,16 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
     int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
 
+    int resized = (!g_bbBar.hdc || !g_bbBar.bmp || g_bbBar.w != w || g_bbBar.h != h);
     HDC hdc = BackBufEnsure(&g_bbBar, hdcOut, w, h);
     if (!hdc) return;
+
+    // Fast path: if nothing changed and size matches, just blit cached backbuffer!
+    if (!g_barDirty && !resized) {
+        BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+        return;
+    }
+    g_barDirty = 0;
 
     FillRect(hdc, &rc, g_brBg);
     SetBkMode(hdc, TRANSPARENT);
@@ -2448,7 +2497,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == TIMER_STATS) {
                 UpdateSystemStats();
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateTopBar();
             } else if (wp == TIMER_HOTBAR) {
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
@@ -2536,7 +2585,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_WS_UPDATED:
-            InvalidateRect(hwnd, NULL, FALSE);
+            InvalidateTopBar();
             return 0;
 
         case WM_APP_TOGGLE_CTRL:
@@ -2580,7 +2629,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DISPLAYCHANGE:
             SetAppBarPos(hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
+            InvalidateTopBar();
             return 0;
 
         case WM_APP_QUIT:
@@ -2614,7 +2663,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (strcmp(id, g_hoverId) != 0) {
                 lstrcpynA(g_hoverId, id, sizeof(g_hoverId));
                 ParseHoverState(g_hoverId);
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateTopBar();
                 TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
             }
@@ -2627,7 +2676,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hoverId[0] = '\0';
                 g_hoverKind = HOV_NONE;
                 g_hoverIdx = -1;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateTopBar();
             }
             return 0;
 
@@ -2978,7 +3027,7 @@ static void RunControlAction(int act) {
         case ACT_TOOL_EXT:
             g_toolExtensions = !g_toolExtensions;
             if (g_toolExtensions && g_evExtRefresh) SetEvent(g_evExtRefresh);
-            if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+            InvalidateTopBar();
             break;
     }
 }
@@ -3491,17 +3540,18 @@ static HICON GetCachedProcIcon(DWORD pid, const wchar_t* procName) {
             wchar_t path[MAX_PATH];
             DWORD sz = MAX_PATH;
             if (QueryFullProcessImageNameW(hp, 0, path, &sz)) {
-                SHFILEINFOW sfi;
-                ZeroMemory(&sfi, sizeof(sfi));
-                if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
-                    hIcon = sfi.hIcon;
+                // Use lightweight user32 PrivateExtractIconsW instead of SHGetFileInfoW:
+                // avoids initializing Windows Shell/COM/System ImageList (+2 RPC threads, +2.5 MB Priv, +59 GDI)!
+                UINT iconId = 0;
+                if (PrivateExtractIconsW(path, 0, 32, 32, &hIcon, &iconId, 1, 0) == 0) {
+                    hIcon = NULL;
                 }
             }
             CloseHandle(hp);
         }
     }
-    if (g_iconCacheCount < 128) {
-        lstrcpynW(g_iconCache[g_iconCacheCount].procName, procName, 64);
+    if (g_iconCacheCount < 64) {
+        lstrcpynW(g_iconCache[g_iconCacheCount].procName, procName, 40);
         g_iconCache[g_iconCacheCount].hIcon = hIcon;
         g_iconCacheCount++;
     }
@@ -3554,6 +3604,7 @@ static int CmpWinItem(const void* a, const void* b) {
 }
 
 static void ApplyExposeFilter(void) {
+    if (!g_filtGroups || !g_allWins || !g_filtWins || !g_filtMeta) return;
     wchar_t q[128] = L"";
     GetWindowTextW(g_hwndExpFilter, q, 128);
     int qlen = lstrlenW(q);
@@ -3765,6 +3816,7 @@ static void SaveShellState(void) {
 }
 
 static void LoadExposeWindowsFromCache(void) {
+    if (!g_allWins) return;
     g_allWinCount = 0;
     EnterCriticalSection(&g_expLock);
     for (int g = 0; g < g_wsGroupCount; g++) {
@@ -4017,6 +4069,7 @@ static void ScrollExposeX(int dx) {
 }
 
 static void ShowExpose(int autoFromStart) {
+    EnsureExposeBuffers();
     g_expAutoShown = autoFromStart;
     g_expMode = autoFromStart ? 0 : 1;
     g_expVisible = 1;
@@ -4046,7 +4099,7 @@ static void ShowExpose(int autoFromStart) {
     }
     ShowWindow(g_hwndExpose, autoFromStart ? SW_SHOWNOACTIVATE : SW_SHOW);
     InvalidateRect(g_hwndExpose, NULL, FALSE);
-    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    InvalidateTopBar();
     if (!autoFromStart) {
         SetForegroundWindow(g_hwndExpose);
         SetFocus(g_hwndExpFilter);
@@ -4059,7 +4112,8 @@ static void HideExpose(void) {
     g_expVisible = 0;
     ShowWindow(g_hwndExpose, SW_HIDE);
     BackBufFree(&g_bbExp);
-    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    FreeExposeBuffers();
+    InvalidateTopBar();
     TrimWorkingSet();
 }
 
@@ -4957,13 +5011,22 @@ static __inline ULONGLONG PmHashGet(const PmHashSlot* tbl, int gen, DWORD pid) {
 
 static int IsProtectedProcess(DWORD pid, const wchar_t* name) {
     if (pid == 0 || pid == 4 || pid == GetCurrentProcessId()) return 1;
-    static const wchar_t* PROT[] = {
-        L"csrss.exe", L"wininit.exe", L"lsass.exe", L"smss.exe",
-        L"services.exe", L"winlogon.exe", L"dwm.exe", L"omarchy-shell.exe",
-        L"System", L"System Idle Process", L"Registry"
-    };
-    for (int i = 0; i < (int)(sizeof(PROT) / sizeof(PROT[0])); i++) {
-        if (_wcsicmp(name, PROT[i]) == 0) return 1;
+    wchar_t c = name[0];
+    if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    switch (c) {
+        case L'c': return _wcsicmp(name, L"csrss.exe") == 0;
+        case L'd': return _wcsicmp(name, L"dwm.exe") == 0;
+        case L'l': return _wcsicmp(name, L"lsass.exe") == 0;
+        case L'o': return _wcsicmp(name, L"omarchy-shell.exe") == 0;
+        case L'r': return _wcsicmp(name, L"Registry") == 0;
+        case L's':
+            return _wcsicmp(name, L"smss.exe") == 0 ||
+                   _wcsicmp(name, L"services.exe") == 0 ||
+                   _wcsicmp(name, L"System") == 0 ||
+                   _wcsicmp(name, L"System Idle Process") == 0;
+        case L'w':
+            return _wcsicmp(name, L"wininit.exe") == 0 ||
+                   _wcsicmp(name, L"winlogon.exe") == 0;
     }
     return 0;
 }
@@ -5131,7 +5194,7 @@ static void ShowProcMon(int mode) {
     ShowWindow(g_hwndProcMon, SW_SHOW);
     SetForegroundWindow(g_hwndProcMon);
     SetFocus(g_hwndProcMon);
-    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    InvalidateTopBar();
 }
 
 static void HideProcMon(void) {
@@ -5151,7 +5214,7 @@ static void HideProcMon(void) {
     g_pmHasDelta = 0;
     g_pmHoverRow = -1;
     g_pmHoverKill = -1;
-    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    InvalidateTopBar();
     TrimWorkingSet();
 }
 
@@ -5363,6 +5426,7 @@ static void QuitAll(void) {
     if (g_pmRows) { free(g_pmRows); g_pmRows = NULL; }
     if (g_pmSysBuf) { free(g_pmSysBuf); g_pmSysBuf = NULL; g_pmSysBufCap = 0; }
     if (g_pmHash) { free(g_pmHash); g_pmHash = NULL; g_pmHashGen = 0; }
+    FreeExposeBuffers();
 }
 
 static void InitGdiResources(void) {

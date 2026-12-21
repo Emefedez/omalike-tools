@@ -2,7 +2,7 @@
 # Polled asynchronously on a background thread (zero extra daemon).
 name=cloudflare-warp
 label=1.1.1.1
-interval_sec=5
+interval_sec=15
 status_cmd="C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status
 click_cmd=cmd.exe /d /c if exist "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" (("C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status 2>nul | findstr /i /c:": Connected" >nul) && "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" disconnect || "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" connect)
 on_match=: Connected
