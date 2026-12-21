@@ -56,6 +56,7 @@ static RECT g_rcAllBtn;
 static RECT g_rcNoneBtn;
 
 static HFONT g_fontUi = NULL, g_fontTitle = NULL, g_fontSub = NULL;
+static int g_cyUi = 14, g_cySub = 13, g_cyTitle = 17;
 static HBRUSH g_brBg = NULL, g_brCard = NULL;
 static HPEN g_penAccent = NULL;
 
@@ -237,113 +238,146 @@ static void DrawRound(HDC hdc, const RECT* rc, int r, COLORREF fill, COLORREF bo
     SelectObject(hdc, obr);
 }
 
-static void PaintPicker(HWND hwnd, HDC hdcOut) {
+static void FocusRowRect(int idx, const RECT* rc, RECT* out) {
+    int visIdx = idx - g_scroll;
+    int pad = Px(14);
+    int ry = RowTopY();
+    int rh = RowHeight();
+    out->left = pad;
+    out->top = ry + visIdx * rh;
+    out->right = rc->right - pad;
+    out->bottom = ry + (visIdx + 1) * rh - Px(2);
+}
+
+static void InvalidateFocusRow(HWND hwnd, int idx) {
+    if (idx < g_scroll || idx >= g_winCount) return;
+    RECT rc; GetClientRect(hwnd, &rc);
+    if (idx >= g_scroll + VisibleRows(&rc)) return;
+    RECT rr; FocusRowRect(idx, &rc, &rr);
+    InvalidateRect(hwnd, &rr, FALSE);
+}
+
+static void InvalidateFocusFooterBtn(HWND hwnd) {
+    if (g_rcLockBtn.right > g_rcLockBtn.left)
+        InvalidateRect(hwnd, &g_rcLockBtn, FALSE);
+}
+
+static void PaintPicker(HWND hwnd, HDC hdcOut, const RECT* dirtyIn) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
+    RECT dirty = (dirtyIn && dirtyIn->right > dirtyIn->left && dirtyIn->bottom > dirtyIn->top) ? *dirtyIn : rc;
+    int fullPaint = (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= w && dirty.bottom >= h);
     HDC hdc = EnsureBackBuf(hdcOut, w, h);
     if (!hdc) return;
 
-    FillRect(hdc, &rc, g_brBg);
-    FrameRect(hdc, &rc, g_brCard);
-    HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
-    HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Rectangle(hdc, 0, 0, w, h);
-    SelectObject(hdc, obr);
-    SelectObject(hdc, op);
+    FillRect(hdc, fullPaint ? &rc : &dirty, g_brBg);
+    if (fullPaint) {
+        HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
+        HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, w, h);
+        SelectObject(hdc, obr);
+        SelectObject(hdc, op);
+    }
 
     SetBkMode(hdc, TRANSPARENT);
     int pad = Px(14);
-
-    // Header
-    SelectObject(hdc, g_fontTitle);
-    SetTextColor(hdc, COL_ACCENT);
-    RECT rHdr = { pad, Px(10), w - pad, Px(34) };
-    DrawTextW(hdc, L"Focus Lock  (pick windows to keep)", -1, &rHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // Duration pills + All / None
     int yBar = Px(42);
-    int x = pad;
-    SelectObject(hdc, g_fontSub);
-    for (int i = 0; i < 4; i++) {
-        wchar_t lbl[16];
-        wsprintfW(lbl, L"%dm", g_durs[i]);
-        RECT br = { x, yBar, x + Px(48), yBar + Px(26) };
-        g_rcDur[i] = br;
-        int act = (g_durMins == g_durs[i]);
-        DrawRound(hdc, &br, Px(6), act ? COL_ACCENT : COL_CARD, act ? COL_ACCENT : COL_BORDER);
-        SetTextColor(hdc, act ? COL_BG : COL_FG);
-        DrawTextW(hdc, lbl, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        x += Px(54);
-    }
-
-    // All / None quick buttons right-aligned
-    g_rcNoneBtn = (RECT){ w - pad - Px(56), yBar, w - pad, yBar + Px(26) };
-    g_rcAllBtn  = (RECT){ g_rcNoneBtn.left - Px(6) - Px(46), yBar, g_rcNoneBtn.left - Px(6), yBar + Px(26) };
-    DrawRound(hdc, &g_rcAllBtn, Px(6), COL_CARD, COL_BORDER);
-    SetTextColor(hdc, COL_CYAN);
-    DrawTextW(hdc, L"All", -1, &g_rcAllBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    DrawRound(hdc, &g_rcNoneBtn, Px(6), COL_CARD, COL_BORDER);
-    SetTextColor(hdc, COL_MUTED);
-    DrawTextW(hdc, L"None", -1, &g_rcNoneBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    // Window list
-    int vis = VisibleRows(&rc);
     int ry = RowTopY();
     int rh = RowHeight();
-    int checkedCnt = 0;
-    for (int i = 0; i < g_winCount; i++) if (g_wins[i].checked) checkedCnt++;
+    int yFoot = h - Px(42);
 
-    for (int i = 0; i < vis && (g_scroll + i) < g_winCount; i++) {
-        int idx = g_scroll + i;
-        WinEntry* e = &g_wins[idx];
-        RECT rr = { pad, ry + i * rh, w - pad, ry + (i + 1) * rh - Px(2) };
-        COLORREF bg = (idx == g_selIdx) ? COL_SEL : ((idx == g_hoverIdx) ? COL_HOVER : COL_CARD);
-        DrawRound(hdc, &rr, Px(5), bg, e->checked ? COL_ACCENT : COL_BORDER);
+    // Header
+    if (dirty.top < Px(36)) {
+        SelectObject(hdc, g_fontTitle);
+        SetTextColor(hdc, COL_ACCENT);
+        RECT rHdr = { pad, Px(10), w - pad, Px(34) };
+        ExtTextOutW(hdc, rHdr.left, rHdr.top + ((rHdr.bottom - rHdr.top) - g_cyTitle) / 2, ETO_CLIPPED, &rHdr,
+                    L"Focus Lock  (pick windows to keep)", 34, NULL);
+    }
 
-        // Checkbox
-        RECT cb = { rr.left + Px(8), rr.top + Px(6), rr.left + Px(24), rr.bottom - Px(6) };
-        DrawRound(hdc, &cb, Px(4), e->checked ? COL_ACCENT : COL_BG, e->checked ? COL_ACCENT : COL_MUTED);
-        if (e->checked) {
-            SelectObject(hdc, g_fontSub);
-            SetTextColor(hdc, COL_BG);
-            DrawTextW(hdc, L"x", -1, &cb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-
-        // Process tag
+    // Duration pills + All / None
+    if (dirty.top < yBar + Px(28) && dirty.bottom > yBar) {
+        int x = pad;
         SelectObject(hdc, g_fontSub);
+        for (int i = 0; i < 4; i++) {
+            wchar_t lbl[16];
+            wsprintfW(lbl, L"%dm", g_durs[i]);
+            RECT br = { x, yBar, x + Px(48), yBar + Px(26) };
+            g_rcDur[i] = br;
+            int act = (g_durMins == g_durs[i]);
+            DrawRound(hdc, &br, Px(6), act ? COL_ACCENT : COL_CARD, act ? COL_ACCENT : COL_BORDER);
+            SetTextColor(hdc, act ? COL_BG : COL_FG);
+            DrawTextW(hdc, lbl, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            x += Px(54);
+        }
+        g_rcNoneBtn = (RECT){ w - pad - Px(56), yBar, w - pad, yBar + Px(26) };
+        g_rcAllBtn  = (RECT){ g_rcNoneBtn.left - Px(6) - Px(46), yBar, g_rcNoneBtn.left - Px(6), yBar + Px(26) };
+        DrawRound(hdc, &g_rcAllBtn, Px(6), COL_CARD, COL_BORDER);
         SetTextColor(hdc, COL_CYAN);
-        RECT rp = { cb.right + Px(8), rr.top, cb.right + Px(108), rr.bottom };
-        DrawTextW(hdc, e->proc, -1, &rp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, L"All", -1, &g_rcAllBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawRound(hdc, &g_rcNoneBtn, Px(6), COL_CARD, COL_BORDER);
+        SetTextColor(hdc, COL_MUTED);
+        DrawTextW(hdc, L"None", -1, &g_rcNoneBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
 
-        // Window title
-        SelectObject(hdc, g_fontUi);
-        SetTextColor(hdc, e->checked ? COL_FG : RGB(0xa9, 0xb1, 0xd6));
-        RECT rt = { rp.right + Px(6), rr.top, rr.right - Px(8), rr.bottom };
-        DrawTextW(hdc, e->title, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    // Window list (only rows intersecting dirty rect!)
+    int vis = VisibleRows(&rc);
+    if (dirty.bottom > ry && dirty.top < ry + vis * rh) {
+        for (int i = 0; i < vis && (g_scroll + i) < g_winCount; i++) {
+            int idx = g_scroll + i;
+            RECT rr = { pad, ry + i * rh, w - pad, ry + (i + 1) * rh - Px(2) };
+            if (rr.bottom <= dirty.top || rr.top >= dirty.bottom) continue;
+            WinEntry* e = &g_wins[idx];
+            COLORREF bg = (idx == g_selIdx) ? COL_SEL : ((idx == g_hoverIdx) ? COL_HOVER : COL_CARD);
+            DrawRound(hdc, &rr, Px(5), bg, e->checked ? COL_ACCENT : COL_BORDER);
+
+            RECT cb = { rr.left + Px(8), rr.top + Px(6), rr.left + Px(24), rr.bottom - Px(6) };
+            DrawRound(hdc, &cb, Px(4), e->checked ? COL_ACCENT : COL_BG, e->checked ? COL_ACCENT : COL_MUTED);
+            if (e->checked) {
+                SelectObject(hdc, g_fontSub);
+                SetTextColor(hdc, COL_BG);
+                ExtTextOutW(hdc, cb.left + Px(5), cb.top + ((cb.bottom - cb.top) - g_cySub) / 2, ETO_CLIPPED, &cb, L"x", 1, NULL);
+            }
+
+            SelectObject(hdc, g_fontSub);
+            SetTextColor(hdc, COL_CYAN);
+            RECT rp = { cb.right + Px(8), rr.top, cb.right + Px(108), rr.bottom };
+            ExtTextOutW(hdc, rp.left, rp.top + ((rp.bottom - rp.top) - g_cySub) / 2, ETO_CLIPPED, &rp, e->proc, lstrlenW(e->proc), NULL);
+
+            SelectObject(hdc, g_fontUi);
+            SetTextColor(hdc, e->checked ? COL_FG : RGB(0xa9, 0xb1, 0xd6));
+            RECT rt = { rp.right + Px(6), rr.top, rr.right - Px(8), rr.bottom };
+            ExtTextOutW(hdc, rt.left, rt.top + ((rt.bottom - rt.top) - g_cyUi) / 2, ETO_CLIPPED, &rt, e->title, lstrlenW(e->title), NULL);
+        }
     }
 
     // Bottom action bar
-    int yFoot = h - Px(42);
-    g_rcLockBtn   = (RECT){ w - pad - Px(128), yFoot, w - pad, yFoot + Px(30) };
-    g_rcCancelBtn = (RECT){ g_rcLockBtn.left - Px(8) - Px(76), yFoot, g_rcLockBtn.left - Px(8), yFoot + Px(30) };
+    if (dirty.bottom > yFoot) {
+        int checkedCnt = 0;
+        for (int i = 0; i < g_winCount; i++) if (g_wins[i].checked) checkedCnt++;
+        g_rcLockBtn   = (RECT){ w - pad - Px(128), yFoot, w - pad, yFoot + Px(30) };
+        g_rcCancelBtn = (RECT){ g_rcLockBtn.left - Px(8) - Px(76), yFoot, g_rcLockBtn.left - Px(8), yFoot + Px(30) };
 
-    DrawRound(hdc, &g_rcCancelBtn, Px(6), COL_CARD, COL_BORDER);
-    SelectObject(hdc, g_fontSub);
-    SetTextColor(hdc, COL_MUTED);
-    DrawTextW(hdc, L"Cancel", -1, &g_rcCancelBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawRound(hdc, &g_rcCancelBtn, Px(6), COL_CARD, COL_BORDER);
+        SelectObject(hdc, g_fontSub);
+        SetTextColor(hdc, COL_MUTED);
+        DrawTextW(hdc, L"Cancel", -1, &g_rcCancelBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    DrawRound(hdc, &g_rcLockBtn, Px(6), checkedCnt > 0 ? COL_ACCENT : COL_CARD, checkedCnt > 0 ? COL_ACCENT : COL_BORDER);
-    SetTextColor(hdc, checkedCnt > 0 ? COL_BG : COL_MUTED);
-    wchar_t lockLbl[32];
-    wsprintfW(lockLbl, L"Lock %d (%dm)", checkedCnt, g_durMins);
-    DrawTextW(hdc, lockLbl, -1, &g_rcLockBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawRound(hdc, &g_rcLockBtn, Px(6), checkedCnt > 0 ? COL_ACCENT : COL_CARD, checkedCnt > 0 ? COL_ACCENT : COL_BORDER);
+        SetTextColor(hdc, checkedCnt > 0 ? COL_BG : COL_MUTED);
+        wchar_t lockLbl[32];
+        wsprintfW(lockLbl, L"Lock %d (%dm)", checkedCnt, g_durMins);
+        DrawTextW(hdc, lockLbl, -1, &g_rcLockBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    RECT rHint = { pad, yFoot, g_rcCancelBtn.left - Px(8), yFoot + Px(30) };
-    SetTextColor(hdc, COL_MUTED);
-    DrawTextW(hdc, L"Space/Click toggle  Enter lock  Esc cancel", -1, &rHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT rHint = { pad, yFoot, g_rcCancelBtn.left - Px(8), yFoot + Px(30) };
+        SetTextColor(hdc, COL_MUTED);
+        ExtTextOutW(hdc, rHint.left, rHint.top + ((rHint.bottom - rHint.top) - g_cySub) / 2, ETO_CLIPPED, &rHint,
+                    L"Space/Click toggle  Enter lock  Esc cancel", 42, NULL);
+    }
 
-    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    BitBlt(hdcOut, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+           hdc, dirty.left, dirty.top, SRCCOPY);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -351,7 +385,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            PaintPicker(hwnd, hdc);
+            PaintPicker(hwnd, hdc, &ps.rcPaint);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -365,7 +399,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int idx = g_scroll + (pt.y - RowTopY()) / RowHeight();
                 if (idx >= 0 && idx < g_winCount) nh = idx;
             }
-            if (nh != g_hoverIdx) { g_hoverIdx = nh; InvalidateRect(hwnd, NULL, FALSE); }
+            if (nh != g_hoverIdx) {
+                int old = g_hoverIdx;
+                g_hoverIdx = nh;
+                InvalidateFocusRow(hwnd, old);
+                InvalidateFocusRow(hwnd, nh);
+            }
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -398,9 +437,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (pt.y >= RowTopY() && pt.y < RowTopY() + VisibleRows(&rc) * RowHeight()) {
                 int idx = g_scroll + (pt.y - RowTopY()) / RowHeight();
                 if (idx >= 0 && idx < g_winCount) {
+                    int oldSel = g_selIdx;
                     g_selIdx = idx;
                     g_wins[idx].checked = !g_wins[idx].checked;
-                    InvalidateRect(hwnd, NULL, FALSE);
+                    if (oldSel != idx) InvalidateFocusRow(hwnd, oldSel);
+                    InvalidateFocusRow(hwnd, idx);
+                    InvalidateFocusFooterBtn(hwnd);
                 }
             }
             return 0;
@@ -412,21 +454,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RETURN) { ApplyFocusLock(); DestroyWindow(hwnd); return 0; }
             if (wp == VK_SPACE && g_selIdx >= 0 && g_selIdx < g_winCount) {
                 g_wins[g_selIdx].checked = !g_wins[g_selIdx].checked;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateFocusRow(hwnd, g_selIdx);
+                InvalidateFocusFooterBtn(hwnd);
                 return 0;
             }
             if (wp == VK_UP && g_winCount > 0) {
+                int oldSel = g_selIdx, oldScroll = g_scroll;
                 g_selIdx = (g_selIdx > 0) ? g_selIdx - 1 : g_winCount - 1;
                 if (g_selIdx < g_scroll) g_scroll = g_selIdx;
                 if (g_selIdx >= g_scroll + vis) g_scroll = g_selIdx - vis + 1;
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (g_scroll != oldScroll) InvalidateRect(hwnd, NULL, FALSE);
+                else { InvalidateFocusRow(hwnd, oldSel); InvalidateFocusRow(hwnd, g_selIdx); }
                 return 0;
             }
             if (wp == VK_DOWN && g_winCount > 0) {
+                int oldSel = g_selIdx, oldScroll = g_scroll;
                 g_selIdx = (g_selIdx + 1) % g_winCount;
                 if (g_selIdx < g_scroll) g_scroll = g_selIdx;
                 if (g_selIdx >= g_scroll + vis) g_scroll = g_selIdx - vis + 1;
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (g_scroll != oldScroll) InvalidateRect(hwnd, NULL, FALSE);
+                else { InvalidateFocusRow(hwnd, oldSel); InvalidateFocusRow(hwnd, g_selIdx); }
                 return 0;
             }
             if (wp == 'A') {
@@ -460,6 +507,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     g_fontTitle = CreateFontW(-Px(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_fontUi    = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_fontSub   = CreateFontW(-Px(11), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    {
+        HDC mdc = GetDC(NULL);
+        TEXTMETRICW tm;
+        HFONT of = (HFONT)SelectObject(mdc, g_fontTitle);
+        GetTextMetricsW(mdc, &tm); g_cyTitle = tm.tmHeight;
+        SelectObject(mdc, g_fontUi);
+        GetTextMetricsW(mdc, &tm); g_cyUi = tm.tmHeight;
+        SelectObject(mdc, g_fontSub);
+        GetTextMetricsW(mdc, &tm); g_cySub = tm.tmHeight;
+        SelectObject(mdc, of);
+        ReleaseDC(NULL, mdc);
+    }
     g_brBg      = CreateSolidBrush(COL_BG);
     g_brCard    = CreateSolidBrush(COL_CARD);
     g_penAccent = CreatePen(PS_SOLID, 1, COL_ACCENT);

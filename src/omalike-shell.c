@@ -2075,27 +2075,57 @@ typedef struct _MIN_AA {
 } MIN_AA;
 
 typedef ULONG (WINAPI *PFN_GetAdaptersAddresses)(ULONG, ULONG, PVOID, PVOID, PULONG);
+typedef void (WINAPI *PFN_IpInterfaceChangeCallback)(PVOID, PVOID, ULONG);
+typedef LONG (WINAPI *PFN_NotifyIpInterfaceChange)(ULONG, PFN_IpInterfaceChangeCallback, PVOID, BOOLEAN, HANDLE*);
+typedef LONG (WINAPI *PFN_CancelMibChangeNotify2)(HANDLE);
+
+static volatile LONG g_netCacheDirty = 1;
+static HANDLE g_netNotifyHandle = NULL;
+static PFN_CancelMibChangeNotify2 g_pfnCancelMibNotify = NULL;
+
+static void WINAPI OnIpInterfaceChanged(PVOID callerCtx, PVOID row, ULONG notificationType) {
+    (void)callerCtx; (void)row; (void)notificationType;
+    InterlockedExchange(&g_netCacheDirty, 1);
+}
 
 static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap) {
-    *outKind = 0;
-    lstrcpynW(outName, L"Offline", outNameCap);
-
     static HMODULE s_hIp = NULL;
     static PFN_GetAdaptersAddresses s_pfn = NULL;
     static BYTE* s_buf = NULL;
     static ULONG s_cap = 0;
+    static int s_notifyInit = 0;
+    static int s_cachedKind = 0;
+    static wchar_t s_cachedName[64] = L"Offline";
 
     if (!s_pfn) {
         if (!s_hIp) s_hIp = LoadLibraryW(L"iphlpapi.dll");
-        if (!s_hIp) return;
+        if (!s_hIp) { *outKind = 0; lstrcpynW(outName, L"Offline", outNameCap); return; }
         s_pfn = (PFN_GetAdaptersAddresses)GetProcAddress(s_hIp, "GetAdaptersAddresses");
-        if (!s_pfn) return;
+        if (!s_pfn) { *outKind = 0; lstrcpynW(outName, L"Offline", outNameCap); return; }
+    }
+
+    if (!s_notifyInit) {
+        s_notifyInit = 1;
+        PFN_NotifyIpInterfaceChange pfnNotify = (PFN_NotifyIpInterfaceChange)GetProcAddress(s_hIp, "NotifyIpInterfaceChange");
+        g_pfnCancelMibNotify = (PFN_CancelMibChangeNotify2)GetProcAddress(s_hIp, "CancelMibChangeNotify2");
+        if (pfnNotify) {
+            if (pfnNotify(AF_UNSPEC, OnIpInterfaceChanged, NULL, FALSE, &g_netNotifyHandle) != NO_ERROR) {
+                g_netNotifyHandle = NULL;
+            }
+        }
+    }
+
+    // Fast path: OS-notified cache hit (<0.0001 ms, zero kernel walk!)
+    if (g_netNotifyHandle && !InterlockedExchange(&g_netCacheDirty, 0)) {
+        *outKind = s_cachedKind;
+        lstrcpynW(outName, s_cachedName, outNameCap);
+        return;
     }
 
     if (!s_buf) {
         s_cap = 16384;
         s_buf = (BYTE*)malloc(s_cap);
-        if (!s_buf) { s_cap = 0; return; }
+        if (!s_buf) { s_cap = 0; *outKind = 0; lstrcpynW(outName, L"Offline", outNameCap); return; }
     }
 
     ULONG bufLen = s_cap;
@@ -2103,7 +2133,7 @@ static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap
     ULONG ret = s_pfn(AF_UNSPEC, 0x000E, NULL, s_buf, &bufLen);
     if (ret == ERROR_BUFFER_OVERFLOW && bufLen <= 262144) {
         BYTE* nb = (BYTE*)realloc(s_buf, bufLen);
-        if (!nb) return;
+        if (!nb) { *outKind = s_cachedKind; lstrcpynW(outName, s_cachedName, outNameCap); return; }
         s_buf = nb;
         s_cap = bufLen;
         ret = s_pfn(AF_UNSPEC, 0x000E, NULL, s_buf, &bufLen);
@@ -2125,7 +2155,6 @@ static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap
             }
             if (!aa->FirstUnicastAddress) continue;
             int kind = (aa->IfType == 71) ? 1 : 2;
-            // Prefer Ethernet (2) over Wi-Fi (1) if both active, otherwise take first active
             if (kind > bestKind) {
                 bestKind = kind;
                 if (aa->FriendlyName && aa->FriendlyName[0])
@@ -2135,6 +2164,8 @@ static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap
             }
         }
     }
+    s_cachedKind = bestKind;
+    lstrcpynW(s_cachedName, bestName, 64);
     *outKind = bestKind;
     lstrcpynW(outName, bestName, outNameCap);
 }
@@ -3455,7 +3486,18 @@ static int ToolsMenuHitTest(int my) {
     return -1;
 }
 
+static void ToolsMenuRowRect(int idx, int w, RECT* out) {
+    int y = ToolsMenuRowY(idx);
+    int rh = g_toolsMenuItems[idx].id == 0 ? Px(9) : Px(28);
+    out->left = 1;
+    out->top = y;
+    out->right = w - 1;
+    out->bottom = y + rh;
+}
+
 static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static int s_cyRow = 0, s_cySub = 0;
+    static int s_hintW[TOOLS_MENU_COUNT];
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -3465,27 +3507,53 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HDC hdc = BackBufEnsure(&g_bbTools, hdcOut, w, h);
             if (!hdc) { EndPaint(hwnd, &ps); return 0; }
 
-            FillRect(hdc, &rc, g_brBg);
-            HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
-            HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, 0, 0, w, h);
-            SelectObject(hdc, obr);
-            SelectObject(hdc, op);
+            if (!s_cyRow) {
+                TEXTMETRICW tm;
+                SelectObject(hdc, g_fontRow);
+                GetTextMetricsW(hdc, &tm); s_cyRow = tm.tmHeight;
+                SelectObject(hdc, g_fontSub);
+                GetTextMetricsW(hdc, &tm); s_cySub = tm.tmHeight;
+                for (int i = 0; i < TOOLS_MENU_COUNT; i++) {
+                    if (g_toolsMenuItems[i].hint) {
+                        SIZE sz = {0};
+                        GetTextExtentPoint32W(hdc, g_toolsMenuItems[i].hint, lstrlenW(g_toolsMenuItems[i].hint), &sz);
+                        s_hintW[i] = sz.cx;
+                    } else s_hintW[i] = 0;
+                }
+            }
+
+            RECT dirty = ps.rcPaint;
+            if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) dirty = rc;
+            int fullPaint = (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= w && dirty.bottom >= h);
+            if (fullPaint) {
+                FillRect(hdc, &rc, g_brBg);
+                HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
+                HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, obr);
+                SelectObject(hdc, op);
+            } else {
+                FillRect(hdc, &dirty, g_brBg);
+            }
 
             SetBkMode(hdc, TRANSPARENT);
             int y = Px(6);
             for (int i = 0; i < TOOLS_MENU_COUNT; i++) {
                 const ToolsMenuItem* it = &g_toolsMenuItems[i];
+                int rh = (it->id == 0) ? Px(9) : Px(28);
+                if (y + rh <= dirty.top || y >= dirty.bottom) {
+                    y += rh;
+                    continue;
+                }
                 if (it->id == 0) {
                     int sy = y + Px(4);
                     HPEN sp = (HPEN)SelectObject(hdc, g_penBorder);
                     MoveToEx(hdc, Px(10), sy, NULL);
                     LineTo(hdc, w - Px(10), sy);
                     SelectObject(hdc, sp);
-                    y += Px(9);
+                    y += rh;
                     continue;
                 }
-                int rh = Px(28);
                 if (i == g_tmHover) {
                     RECT hr = { Px(5), y, w - Px(5), y + rh };
                     FillRoundBox(hdc, &hr, Px(5), COL_HOVER, COL_BORDER, 1);
@@ -3494,16 +3562,26 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SelectObject(hdc, g_fontRow);
                 SetTextColor(hdc, (i == g_tmHover) ? COL_CYAN : COL_FG);
                 RECT lr = { Px(34), y, w - Px(92), y + rh };
-                DrawTextW(hdc, it->label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                ExtTextOutW(hdc, Px(34), y + (rh - s_cyRow) / 2, ETO_CLIPPED, &lr, it->label, lstrlenW(it->label), NULL);
                 if (it->hint) {
                     SelectObject(hdc, g_fontSub);
                     SetTextColor(hdc, COL_MUTED);
                     RECT hr2 = { w - Px(96), y, w - Px(12), y + rh };
-                    DrawTextW(hdc, it->hint, -1, &hr2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    int hx = w - Px(12) - s_hintW[i];
+                    ExtTextOutW(hdc, hx, y + (rh - s_cySub) / 2, ETO_CLIPPED, &hr2, it->hint, lstrlenW(it->hint), NULL);
                 }
                 y += rh;
             }
-            BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            if (!fullPaint) {
+                // Ensure accent border stays intact if dirty touched edges
+                HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
+                HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, obr);
+                SelectObject(hdc, op);
+            }
+            BitBlt(hdcOut, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+                   hdc, dirty.left, dirty.top, SRCCOPY);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -3512,8 +3590,12 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_MOUSEMOVE: {
             int nh = ToolsMenuHitTest((short)HIWORD(lp));
             if (nh != g_tmHover) {
+                int old = g_tmHover;
                 g_tmHover = nh;
-                InvalidateRect(hwnd, NULL, FALSE);
+                RECT rc; GetClientRect(hwnd, &rc);
+                RECT rr;
+                if (old >= 0) { ToolsMenuRowRect(old, rc.right, &rr); InvalidateRect(hwnd, &rr, FALSE); }
+                if (nh >= 0)  { ToolsMenuRowRect(nh,  rc.right, &rr); InvalidateRect(hwnd, &rr, FALSE); }
             }
             SetCursor(LoadCursorW(NULL, nh >= 0 ? IDC_HAND : IDC_ARROW));
             return 0;
@@ -3533,12 +3615,18 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (wp == VK_DOWN || wp == VK_UP) {
                 int dir = (wp == VK_DOWN) ? 1 : -1;
+                int old = g_tmHover;
                 int cur = g_tmHover;
                 for (int tries = 0; tries < TOOLS_MENU_COUNT; tries++) {
                     cur = (cur + dir + TOOLS_MENU_COUNT) % TOOLS_MENU_COUNT;
                     if (g_toolsMenuItems[cur].id != 0) { g_tmHover = cur; break; }
                 }
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (g_tmHover != old) {
+                    RECT rc; GetClientRect(hwnd, &rc);
+                    RECT rr;
+                    if (old >= 0) { ToolsMenuRowRect(old, rc.right, &rr); InvalidateRect(hwnd, &rr, FALSE); }
+                    if (g_tmHover >= 0) { ToolsMenuRowRect(g_tmHover, rc.right, &rr); InvalidateRect(hwnd, &rr, FALSE); }
+                }
                 return 0;
             }
             return 0;
@@ -7199,10 +7287,20 @@ static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 Rectangle(hdc, 0, 0, w, h);
                 SelectObject(hdc, oldBr);
                 SelectObject(hdc, oldP);
+                static int s_tCyBold = 0, s_tCySub = 0;
+                if (!s_tCyBold) {
+                    TEXTMETRICW tm;
+                    SelectObject(hdc, g_fontRowBold); GetTextMetricsW(hdc, &tm); s_tCyBold = tm.tmHeight;
+                    SelectObject(hdc, g_fontSub); GetTextMetricsW(hdc, &tm); s_tCySub = tm.tmHeight;
+                }
                 RECT tr = { Px(14), Px(10), w - Px(12), Px(30) };
-                DrawTextCell(hdc, g_fontRowBold, g_toastTitle, &tr, g_toastTone, DT_LEFT | DT_END_ELLIPSIS);
+                SelectObject(hdc, g_fontRowBold);
+                SetTextColor(hdc, g_toastTone);
+                ExtTextOutW(hdc, tr.left, tr.top + ((tr.bottom - tr.top) - s_tCyBold) / 2, ETO_CLIPPED, &tr, g_toastTitle, lstrlenW(g_toastTitle), NULL);
                 RECT mr = { Px(14), Px(32), w - Px(12), h - Px(10) };
-                DrawTextCell(hdc, g_fontSub, g_toastMsg, &mr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+                SelectObject(hdc, g_fontSub);
+                SetTextColor(hdc, COL_FG);
+                ExtTextOutW(hdc, mr.left, mr.top + ((mr.bottom - mr.top) - s_tCySub) / 2, ETO_CLIPPED, &mr, g_toastMsg, lstrlenW(g_toastMsg), NULL);
                 BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
             }
             EndPaint(hwnd, &ps);
@@ -9116,6 +9214,10 @@ static void FreeGdiResources(void) {
     if (g_tpCachedProc) { CloseHandle(g_tpCachedProc); g_tpCachedProc = NULL; }
     if (g_svcTvicHandle) { CloseServiceHandle(g_svcTvicHandle); g_svcTvicHandle = NULL; }
     if (g_scmHandle) { CloseServiceHandle(g_scmHandle); g_scmHandle = NULL; }
+    if (g_netNotifyHandle && g_pfnCancelMibNotify) {
+        g_pfnCancelMibNotify(g_netNotifyHandle);
+        g_netNotifyHandle = NULL;
+    }
     if (g_hNightLightKey) { RegCloseKey(g_hNightLightKey); g_hNightLightKey = NULL; }
     if (g_fontBar) DeleteObject(g_fontBar);
     if (g_fontIcon) DeleteObject(g_fontIcon);
