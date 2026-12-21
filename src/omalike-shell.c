@@ -3299,34 +3299,36 @@ static void HideCalendarPopup(void);
 static int IsProcessElevated(void);
 static void RestartAsAdmin(void);
 static void ForceForegroundWindow(HWND hwnd);
+static void FillRoundBox(HDC hdc, const RECT* rc, int radius, COLORREF fillCol, COLORREF borderCol, int borderPx);
 
-static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING, 3001, L"Clipboard History\tWin+Shift+V");
-    AppendMenuW(menu, MF_STRING, 3002, L"Emoji && Glyphs");
-    AppendMenuW(menu, MF_STRING, 3003, L"OCR Clipboard Image");
-    AppendMenuW(menu, MF_STRING, 3004, L"Pin Clipboard Image");
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, 3005, L"Focus Lock (25m)");
-    AppendMenuW(menu, MF_STRING, 3006, L"Battery && Fan Health");
-    AppendMenuW(menu, MF_STRING, 3007, L"Calendar");
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, 3008, L"All Apps (Expose)");
-    AppendMenuW(menu, MF_STRING, 3009, L"Terminal Switcher");
-    AppendMenuW(menu, MF_STRING, 3010, L"T480s Control");
+typedef struct {
+    int id;               // 0 = separator
+    const wchar_t* label;
+    const wchar_t* hint;
+    COLORREF iconCol;
+} ToolsMenuItem;
 
-    POINT pt;
-    if (anchor && anchor->right > anchor->left) {
-        pt.x = anchor->left;
-        pt.y = anchor->bottom;
-        ClientToScreen(owner, &pt);
-    } else {
-        GetCursorPos(&pt);
-    }
-    SetForegroundWindow(owner);
-    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, NULL);
-    DestroyMenu(menu);
+static const ToolsMenuItem g_toolsMenuItems[] = {
+    { 3001, L"Clipboard History",    L"Alt+Shift+V",    RGB(0x7a, 0xa2, 0xf7) },
+    { 3002, L"Emoji & Glyphs",       L"Alt+Ctrl+.",     RGB(0xe0, 0xaf, 0x68) },
+    { 3003, L"OCR Clipboard Image",  L"Alt+Shift+O",    RGB(0x7d, 0xcf, 0xff) },
+    { 3004, L"Pin Clipboard Image",  L"Alt+Ctrl+I",     RGB(0xbb, 0x9a, 0xf7) },
+    { 0,    NULL,                    NULL,              0 },
+    { 3005, L"Focus Lock",           L"Alt+Ctrl+9",     RGB(0xf7, 0x76, 0x8e) },
+    { 3006, L"Battery & Fan Health", L"Alt+Ctrl+B",     RGB(0x9e, 0xce, 0x6a) },
+    { 3007, L"Calendar",             L"Clock",          RGB(0x7d, 0xcf, 0xff) },
+    { 0,    NULL,                    NULL,              0 },
+    { 3008, L"All Apps (Expose)",    L"Win+Space",      RGB(0x7a, 0xa2, 0xf7) },
+    { 3009, L"Terminal Switcher",    L"Win+Alt+Enter",  RGB(0x9e, 0xce, 0x6a) },
+    { 3010, L"T480s Control",        L"Win+Shift+O",    RGB(0xc0, 0xca, 0xf5) },
+};
+#define TOOLS_MENU_COUNT ((int)(sizeof(g_toolsMenuItems) / sizeof(g_toolsMenuItems[0])))
+
+static HWND g_hwndToolsMenu = NULL;
+static int g_tmHover = -1;
+static int g_tmResult = 0;
+
+static void ExecuteToolsMenuCmd(int cmd) {
     switch (cmd) {
         case 3001: ToggleClipboardPicker(); break;
         case 3002: ToggleEmojiPicker(); break;
@@ -3348,6 +3350,242 @@ static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
         case 3009: ToggleTermSwitcher(); break;
         case 3010: ToggleControl(); break;
     }
+}
+
+static void DrawToolsMenuIcon(HDC hdc, int id, int cx, int cy, COLORREF col) {
+    int r = Px(5);
+    HPEN pen = CreatePen(PS_SOLID, (Px(1) > 1 ? Px(1) : 1), col);
+    HPEN op = (HPEN)SelectObject(hdc, pen);
+    HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    switch (id) {
+        case 3001: // Clipboard
+            Rectangle(hdc, cx - r + 1, cy - r + 2, cx + r - 1, cy + r);
+            MoveToEx(hdc, cx - 2, cy - r + 1, NULL); LineTo(hdc, cx + 2, cy - r + 1);
+            MoveToEx(hdc, cx - 2, cy + 0, NULL); LineTo(hdc, cx + 2, cy + 0);
+            break;
+        case 3002: // Emoji / Smile
+            Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+            SetPixelV(hdc, cx - 2, cy - 1, col);
+            SetPixelV(hdc, cx + 2, cy - 1, col);
+            Arc(hdc, cx - 3, cy - 2, cx + 3, cy + 3, cx - 3, cy + 1, cx + 3, cy + 1);
+            break;
+        case 3003: // OCR scan brackets
+            MoveToEx(hdc, cx - r, cy - 2, NULL); LineTo(hdc, cx - r, cy - r); LineTo(hdc, cx - 2, cy - r);
+            MoveToEx(hdc, cx + 2, cy - r, NULL); LineTo(hdc, cx + r, cy - r); LineTo(hdc, cx + r, cy - 2);
+            MoveToEx(hdc, cx - r, cy + 2, NULL); LineTo(hdc, cx - r, cy + r); LineTo(hdc, cx - 2, cy + r);
+            MoveToEx(hdc, cx + 2, cy + r, NULL); LineTo(hdc, cx + r, cy + r); LineTo(hdc, cx + r, cy + 2);
+            MoveToEx(hdc, cx - 3, cy, NULL); LineTo(hdc, cx + 3, cy);
+            break;
+        case 3004: // Pin
+            Ellipse(hdc, cx - 3, cy - r, cx + 3, cy + 1);
+            MoveToEx(hdc, cx, cy + 1, NULL); LineTo(hdc, cx, cy + r + 1);
+            break;
+        case 3005: // Lock
+            Rectangle(hdc, cx - 4, cy - 1, cx + 4, cy + r);
+            Arc(hdc, cx - 3, cy - r, cx + 3, cy + 1, cx + 3, cy - 1, cx - 3, cy - 1);
+            break;
+        case 3006: // Battery
+            Rectangle(hdc, cx - r, cy - 3, cx + r - 1, cy + 4);
+            MoveToEx(hdc, cx + r, cy - 1, NULL); LineTo(hdc, cx + r, cy + 2);
+            MoveToEx(hdc, cx - r + 2, cy, NULL); LineTo(hdc, cx + 1, cy);
+            break;
+        case 3007: // Calendar
+            Rectangle(hdc, cx - r, cy - r + 1, cx + r, cy + r);
+            MoveToEx(hdc, cx - r, cy - 1, NULL); LineTo(hdc, cx + r, cy - 1);
+            MoveToEx(hdc, cx - 2, cy - r, NULL); LineTo(hdc, cx - 2, cy - r + 2);
+            MoveToEx(hdc, cx + 2, cy - r, NULL); LineTo(hdc, cx + 2, cy - r + 2);
+            break;
+        case 3008: // Grid / Expose
+            Rectangle(hdc, cx - r, cy - r, cx - 1, cy - 1);
+            Rectangle(hdc, cx + 1, cy - r, cx + r, cy - 1);
+            Rectangle(hdc, cx - r, cy + 1, cx - 1, cy + r);
+            Rectangle(hdc, cx + 1, cy + 1, cx + r, cy + r);
+            break;
+        case 3009: // Terminal >_
+            MoveToEx(hdc, cx - r, cy - 3, NULL); LineTo(hdc, cx - 1, cy); LineTo(hdc, cx - r, cy + 3);
+            MoveToEx(hdc, cx + 1, cy + 3, NULL); LineTo(hdc, cx + r, cy + 3);
+            break;
+        default: // Sliders / Control
+            MoveToEx(hdc, cx - r, cy - 2, NULL); LineTo(hdc, cx + r, cy - 2);
+            MoveToEx(hdc, cx - r, cy + 2, NULL); LineTo(hdc, cx + r, cy + 2);
+            Ellipse(hdc, cx - 3, cy - 4, cx + 1, cy);
+            Ellipse(hdc, cx - 1, cy, cx + 3, cy + 4);
+            break;
+    }
+    SelectObject(hdc, obr);
+    SelectObject(hdc, op);
+    DeleteObject(pen);
+}
+
+static int ToolsMenuRowY(int idx) {
+    int y = Px(6);
+    for (int i = 0; i < idx; i++) {
+        y += g_toolsMenuItems[i].id == 0 ? Px(9) : Px(28);
+    }
+    return y;
+}
+
+static int ToolsMenuHitTest(int my) {
+    int y = Px(6);
+    for (int i = 0; i < TOOLS_MENU_COUNT; i++) {
+        int rh = g_toolsMenuItems[i].id == 0 ? Px(9) : Px(28);
+        if (g_toolsMenuItems[i].id != 0 && my >= y && my < y + rh) return i;
+        y += rh;
+    }
+    return -1;
+}
+
+static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HDC hdc = CreateCompatibleDC(hdcOut);
+            HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+            HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+            FillRect(hdc, &rc, g_brBg);
+            HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
+            HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, 0, 0, w, h);
+            SelectObject(hdc, obr);
+            SelectObject(hdc, op);
+
+            SetBkMode(hdc, TRANSPARENT);
+            int y = Px(6);
+            for (int i = 0; i < TOOLS_MENU_COUNT; i++) {
+                const ToolsMenuItem* it = &g_toolsMenuItems[i];
+                if (it->id == 0) {
+                    int sy = y + Px(4);
+                    HPEN sp = (HPEN)SelectObject(hdc, g_penBorder);
+                    MoveToEx(hdc, Px(10), sy, NULL);
+                    LineTo(hdc, w - Px(10), sy);
+                    SelectObject(hdc, sp);
+                    y += Px(9);
+                    continue;
+                }
+                int rh = Px(28);
+                if (i == g_tmHover) {
+                    RECT hr = { Px(5), y, w - Px(5), y + rh };
+                    FillRoundBox(hdc, &hr, Px(5), COL_HOVER, COL_BORDER, 1);
+                }
+                DrawToolsMenuIcon(hdc, it->id, Px(20), y + rh / 2, it->iconCol);
+                SelectObject(hdc, g_fontRow);
+                SetTextColor(hdc, (i == g_tmHover) ? COL_CYAN : COL_FG);
+                RECT lr = { Px(34), y, w - Px(92), y + rh };
+                DrawTextW(hdc, it->label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                if (it->hint) {
+                    SelectObject(hdc, g_fontSub);
+                    SetTextColor(hdc, COL_MUTED);
+                    RECT hr2 = { w - Px(96), y, w - Px(12), y + rh };
+                    DrawTextW(hdc, it->hint, -1, &hr2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+                y += rh;
+            }
+            BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE: {
+            int nh = ToolsMenuHitTest((short)HIWORD(lp));
+            if (nh != g_tmHover) {
+                g_tmHover = nh;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            SetCursor(LoadCursorW(NULL, nh >= 0 ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            int idx = ToolsMenuHitTest((short)HIWORD(lp));
+            if (idx >= 0) g_tmResult = g_toolsMenuItems[idx].id;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+            if (wp == VK_RETURN && g_tmHover >= 0 && g_toolsMenuItems[g_tmHover].id != 0) {
+                g_tmResult = g_toolsMenuItems[g_tmHover].id;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (wp == VK_DOWN || wp == VK_UP) {
+                int dir = (wp == VK_DOWN) ? 1 : -1;
+                int cur = g_tmHover;
+                for (int tries = 0; tries < TOOLS_MENU_COUNT; tries++) {
+                    cur = (cur + dir + TOOLS_MENU_COUNT) % TOOLS_MENU_COUNT;
+                    if (g_toolsMenuItems[cur].id != 0) { g_tmHover = cur; break; }
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            g_hwndToolsMenu = NULL;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
+    if (g_hwndToolsMenu) {
+        DestroyWindow(g_hwndToolsMenu);
+        return;
+    }
+    static int s_reg = 0;
+    if (!s_reg) {
+        WNDCLASSEXW wc = { sizeof(wc) };
+        wc.lpfnWndProc = ToolsMenuProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.lpszClassName = L"OmarchyToolsMenuWnd";
+        RegisterClassExW(&wc);
+        s_reg = 1;
+    }
+    int w = Px(268);
+    int h = ToolsMenuRowY(TOOLS_MENU_COUNT) + Px(6);
+    POINT pt;
+    if (anchor && anchor->right > anchor->left) {
+        pt.x = anchor->left;
+        pt.y = anchor->bottom + Px(2);
+        ClientToScreen(owner, &pt);
+    } else {
+        GetCursorPos(&pt);
+    }
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (pt.x + w > wa.right - Px(6)) pt.x = wa.right - w - Px(6);
+    if (pt.x < wa.left + Px(6)) pt.x = wa.left + Px(6);
+
+    g_tmHover = -1;
+    g_tmResult = 0;
+    g_hwndToolsMenu = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"OmarchyToolsMenuWnd", L"Tools",
+        WS_POPUP | WS_VISIBLE,
+        pt.x, pt.y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!g_hwndToolsMenu) return;
+    ForceForegroundWindow(g_hwndToolsMenu);
+    SetFocus(g_hwndToolsMenu);
+
+    MSG msg;
+    while (g_hwndToolsMenu && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    int cmd = g_tmResult;
+    g_tmResult = 0;
+    if (cmd) ExecuteToolsMenuCmd(cmd);
 }
 
 static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -8892,6 +9130,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     }
 
     SetProcessDPIAware();
+    {
+        HMODULE hUx = LoadLibraryW(L"uxtheme.dll");
+        if (hUx) {
+            typedef int (WINAPI *FnSetPreferredAppMode)(int);
+            typedef void (WINAPI *FnFlushMenuThemes)(void);
+            FnSetPreferredAppMode pSet = (FnSetPreferredAppMode)GetProcAddress(hUx, MAKEINTRESOURCEA(135));
+            FnFlushMenuThemes pFlush = (FnFlushMenuThemes)GetProcAddress(hUx, MAKEINTRESOURCEA(136));
+            if (pSet) pSet(2); // ForceDark
+            if (pFlush) pFlush();
+        }
+    }
     InitializeCriticalSection(&g_stateLock);
     InitializeCriticalSection(&g_wsSockLock);
     InitializeCriticalSection(&g_expLock);
