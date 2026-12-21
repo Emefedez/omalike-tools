@@ -48,6 +48,7 @@
 #define WM_APP_TOGGLE_EMOJI    (WM_APP + 54)
 #define WM_APP_PIN_CLIP        (WM_APP + 55)
 #define WM_APP_OCR_CLIP        (WM_APP + 56)
+#define WM_APP_MEDIA_UPDATED   (WM_APP + 57)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
@@ -112,6 +113,7 @@ static HWND g_hwndExpose = NULL;
 static HWND g_hwndTerm = NULL;
 static HWND g_hwndProcMon = NULL;
 static HWND g_hwndQuick = NULL;
+static HWND g_hwndMedia = NULL;
 static HWND g_hwndBat = NULL;
 static HWND g_hwndClip = NULL;
 static HWND g_hwndClipSearch = NULL;
@@ -161,6 +163,7 @@ static BackBuf g_bbExp = {0};
 static BackBuf g_bbTerm = {0};
 static BackBuf g_bbPm = {0};
 static BackBuf g_bbQuick = {0};
+static BackBuf g_bbMedia = {0};
 static BackBuf g_bbBat = {0};
 static BackBuf g_bbClip = {0};
 static BackBuf g_bbEmoji = {0};
@@ -331,11 +334,11 @@ static int g_appBarReg = 0;
 static int g_barHeight = 24;
 
 static RECT g_rcMenu, g_rcTools, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat, g_rcTopClock;
-static RECT g_rcStrip, g_rcMediaPrev, g_rcMediaPlay, g_rcMediaNext, g_rcTopVol, g_rcTopNet;
+static RECT g_rcTopMedia, g_rcTopVol, g_rcTopNet;
 static char g_hoverId[48] = "";
 enum {
     HOV_NONE = 0, HOV_MENU, HOV_TOOLS, HOV_APPS, HOV_CPU, HOV_MEM, HOV_BAT, HOV_FOCUS, HOV_CTRL, HOV_WS, HOV_EXT,
-    HOV_MEDIA_PREV, HOV_MEDIA_PLAY, HOV_MEDIA_NEXT, HOV_VOL, HOV_NET
+    HOV_MEDIA, HOV_VOL, HOV_NET
 };
 static int g_hoverKind = HOV_NONE;
 static int g_hoverIdx = -1;
@@ -387,6 +390,24 @@ static int g_quickVisible = 0;
 static int g_quickDragVol = 0;
 static int g_quickHover = 0;
 static RECT g_qRcSlider, g_qRcMute, g_qRcPrev, g_qRcPlay, g_qRcNext, g_qRcWarp, g_qRcNetSet;
+
+// Native SMTC (GlobalSystemMediaTransportControlsSessionManager) state
+static CRITICAL_SECTION g_mediaLock;
+static int g_mediaHasSession = 0;
+static int g_mediaPlaying = 0;
+static wchar_t g_mediaTitle[160] = L"";
+static wchar_t g_mediaArtist[128] = L"";
+static wchar_t g_mediaApp[64] = L"";
+static wchar_t g_mediaPillTxt[96] = L"";
+static wchar_t g_mediaLastPillTxt[96] = L"";
+static int g_mediaPillW = 0;
+static volatile LONG g_mediaRefreshing = 0;
+static DWORD g_mediaLastTick = 0;
+
+// Lazy Media Player popup state (OmarchyMediaWnd — 0 background timer when closed)
+static int g_mediaVisible = 0;
+static int g_mediaHover = 0;
+static RECT g_mRcPrev, g_mRcPlay, g_mRcNext;
 
 // On-demand Process Monitor popup (0 background work when closed!)
 #define PM_MAX_ROWS 10
@@ -2051,6 +2072,318 @@ static void SendMediaKey(WORD vk) {
     SendInput(2, in, sizeof(INPUT));
 }
 
+// ---------------- Native Windows SMTC (via dynamic combase.dll, zero PowerShell) ----------------
+typedef void* OM_HSTRING;
+typedef struct OM_HSTRING_HEADER {
+    union {
+        void* Reserved1;
+        char Reserved2[24];
+    } Reserved;
+} OM_HSTRING_HEADER;
+
+typedef HRESULT (WINAPI *PFN_RoInitialize)(int initType);
+typedef void    (WINAPI *PFN_RoUninitialize)(void);
+typedef HRESULT (WINAPI *PFN_RoGetActivationFactory)(OM_HSTRING activatableClassId, REFIID iid, void** factory);
+typedef HRESULT (WINAPI *PFN_WindowsCreateStringReference)(const wchar_t* src, UINT32 len, OM_HSTRING_HEADER* hdr, OM_HSTRING* out);
+typedef PCWSTR  (WINAPI *PFN_WindowsGetStringRawBuffer)(OM_HSTRING str, UINT32* len);
+typedef HRESULT (WINAPI *PFN_WindowsDeleteString)(OM_HSTRING str);
+
+static HMODULE g_hCombase = NULL;
+static PFN_RoInitialize g_pRoInitialize = NULL;
+static PFN_RoUninitialize g_pRoUninitialize = NULL;
+static PFN_RoGetActivationFactory g_pRoGetActivationFactory = NULL;
+static PFN_WindowsCreateStringReference g_pWinCreateStrRef = NULL;
+static PFN_WindowsGetStringRawBuffer g_pWinGetStrBuf = NULL;
+static PFN_WindowsDeleteString g_pWinDeleteStr = NULL;
+
+static int SmtcLoadCombase(void) {
+    if (g_pRoGetActivationFactory) return 1;
+    if (!g_hCombase) g_hCombase = LoadLibraryW(L"combase.dll");
+    if (!g_hCombase) return 0;
+    g_pRoInitialize = (PFN_RoInitialize)GetProcAddress(g_hCombase, "RoInitialize");
+    g_pRoUninitialize = (PFN_RoUninitialize)GetProcAddress(g_hCombase, "RoUninitialize");
+    g_pRoGetActivationFactory = (PFN_RoGetActivationFactory)GetProcAddress(g_hCombase, "RoGetActivationFactory");
+    g_pWinCreateStrRef = (PFN_WindowsCreateStringReference)GetProcAddress(g_hCombase, "WindowsCreateStringReference");
+    g_pWinGetStrBuf = (PFN_WindowsGetStringRawBuffer)GetProcAddress(g_hCombase, "WindowsGetStringRawBuffer");
+    g_pWinDeleteStr = (PFN_WindowsDeleteString)GetProcAddress(g_hCombase, "WindowsDeleteString");
+    return (g_pRoInitialize && g_pRoUninitialize && g_pRoGetActivationFactory &&
+            g_pWinCreateStrRef && g_pWinGetStrBuf && g_pWinDeleteStr);
+}
+
+// Verified IIDs from Windows SDK 10.0.26100.0 winrt/asyncinfo.h & winrt/windows.media.control.h
+static const GUID K_IID_IAsyncInfo = { 0x00000036, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID K_IID_ISmtcMgrStatics = { 0x2050C4EE, 0x11A0, 0x57DE, { 0xAE, 0xD7, 0xC9, 0x7C, 0x70, 0x33, 0x82, 0x45 } };
+
+typedef struct OM_IAsyncInfo OM_IAsyncInfo;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_IAsyncInfo*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_IAsyncInfo*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_IAsyncInfo*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    HRESULT (STDMETHODCALLTYPE *get_Id)(OM_IAsyncInfo*, unsigned int*);
+    HRESULT (STDMETHODCALLTYPE *get_Status)(OM_IAsyncInfo*, int*);
+    HRESULT (STDMETHODCALLTYPE *get_ErrorCode)(OM_IAsyncInfo*, HRESULT*);
+    HRESULT (STDMETHODCALLTYPE *Cancel)(OM_IAsyncInfo*);
+    HRESULT (STDMETHODCALLTYPE *Close)(OM_IAsyncInfo*);
+} OM_IAsyncInfoVtbl;
+struct OM_IAsyncInfo { const OM_IAsyncInfoVtbl* lpVtbl; };
+
+typedef struct OM_IAsyncOp OM_IAsyncOp;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_IAsyncOp*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_IAsyncOp*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_IAsyncOp*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    void* put_Completed; void* get_Completed;
+    HRESULT (STDMETHODCALLTYPE *GetResults)(OM_IAsyncOp*, void**);
+} OM_IAsyncOpVtbl;
+struct OM_IAsyncOp { const OM_IAsyncOpVtbl* lpVtbl; };
+
+typedef struct OM_ISmtcMgrStatics OM_ISmtcMgrStatics;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_ISmtcMgrStatics*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_ISmtcMgrStatics*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_ISmtcMgrStatics*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    HRESULT (STDMETHODCALLTYPE *RequestAsync)(OM_ISmtcMgrStatics*, OM_IAsyncOp**);
+} OM_ISmtcMgrStaticsVtbl;
+struct OM_ISmtcMgrStatics { const OM_ISmtcMgrStaticsVtbl* lpVtbl; };
+
+typedef struct OM_ISmtcMgr OM_ISmtcMgr;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_ISmtcMgr*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_ISmtcMgr*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_ISmtcMgr*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    HRESULT (STDMETHODCALLTYPE *GetCurrentSession)(OM_ISmtcMgr*, void**);
+    void* GetSessions;
+    void* add_CurrentSessionChanged; void* remove_CurrentSessionChanged;
+    void* add_SessionsChanged; void* remove_SessionsChanged;
+} OM_ISmtcMgrVtbl;
+struct OM_ISmtcMgr { const OM_ISmtcMgrVtbl* lpVtbl; };
+
+typedef struct OM_ISmtcPlaybackInfo OM_ISmtcPlaybackInfo;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_ISmtcPlaybackInfo*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_ISmtcPlaybackInfo*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_ISmtcPlaybackInfo*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    void* get_Controls;
+    HRESULT (STDMETHODCALLTYPE *get_PlaybackStatus)(OM_ISmtcPlaybackInfo*, int*);
+} OM_ISmtcPlaybackInfoVtbl;
+struct OM_ISmtcPlaybackInfo { const OM_ISmtcPlaybackInfoVtbl* lpVtbl; };
+
+typedef struct OM_ISmtcMediaProps OM_ISmtcMediaProps;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_ISmtcMediaProps*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_ISmtcMediaProps*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_ISmtcMediaProps*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    HRESULT (STDMETHODCALLTYPE *get_Title)(OM_ISmtcMediaProps*, OM_HSTRING*);
+    HRESULT (STDMETHODCALLTYPE *get_Subtitle)(OM_ISmtcMediaProps*, OM_HSTRING*);
+    HRESULT (STDMETHODCALLTYPE *get_AlbumArtist)(OM_ISmtcMediaProps*, OM_HSTRING*);
+    HRESULT (STDMETHODCALLTYPE *get_Artist)(OM_ISmtcMediaProps*, OM_HSTRING*);
+} OM_ISmtcMediaPropsVtbl;
+struct OM_ISmtcMediaProps { const OM_ISmtcMediaPropsVtbl* lpVtbl; };
+
+typedef struct OM_ISmtcSession OM_ISmtcSession;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(OM_ISmtcSession*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(OM_ISmtcSession*);
+    ULONG   (STDMETHODCALLTYPE *Release)(OM_ISmtcSession*);
+    void* GetIids; void* GetRuntimeClassName; void* GetTrustLevel;
+    HRESULT (STDMETHODCALLTYPE *get_SourceAppUserModelId)(OM_ISmtcSession*, OM_HSTRING*);
+    HRESULT (STDMETHODCALLTYPE *TryGetMediaPropertiesAsync)(OM_ISmtcSession*, OM_IAsyncOp**);
+    void* GetTimelineProperties;
+    HRESULT (STDMETHODCALLTYPE *GetPlaybackInfo)(OM_ISmtcSession*, OM_ISmtcPlaybackInfo**);
+} OM_ISmtcSessionVtbl;
+struct OM_ISmtcSession { const OM_ISmtcSessionVtbl* lpVtbl; };
+
+static int SmtcWaitAsyncOp(OM_IAsyncOp* op, void** outResult) {
+    *outResult = NULL;
+    if (!op) return 0;
+    OM_IAsyncInfo* ai = NULL;
+    if (FAILED(op->lpVtbl->QueryInterface(op, &K_IID_IAsyncInfo, (void**)&ai)) || !ai) {
+        return 0;
+    }
+    int status = 0;
+    DWORD t0 = GetTickCount();
+    while (SUCCEEDED(ai->lpVtbl->get_Status(ai, &status)) && status == 0) {
+        if (GetTickCount() - t0 > 1500) {
+            ai->lpVtbl->Cancel(ai);
+            break;
+        }
+        Sleep(8);
+    }
+    int ok = 0;
+    if (status == 1) { // AsyncStatus::Completed
+        if (SUCCEEDED(op->lpVtbl->GetResults(op, outResult)) && *outResult) ok = 1;
+    }
+    ai->lpVtbl->Close(ai);
+    ai->lpVtbl->Release(ai);
+    return ok;
+}
+
+static void SmtcHumanizeApp(const wchar_t* aumid, wchar_t* out, int cap) {
+    if (!aumid || !aumid[0]) { out[0] = L'\0'; return; }
+    const wchar_t* p = aumid;
+    const wchar_t* slash = wcsrchr(p, L'\\');
+    if (slash && slash[1]) p = slash + 1;
+    wchar_t tmp[64];
+    lstrcpynW(tmp, p, 64);
+    wchar_t* bang = wcschr(tmp, L'!');
+    if (bang) *bang = L'\0';
+    wchar_t* under = wcschr(tmp, L'_');
+    if (under && under - tmp >= 3) *under = L'\0';
+    int len = lstrlenW(tmp);
+    if (len > 4 && _wcsicmp(tmp + len - 4, L".exe") == 0) tmp[len - 4] = L'\0';
+    if (_wcsicmp(tmp, L"chrome") == 0) lstrcpynW(out, L"Chrome", cap);
+    else if (_wcsicmp(tmp, L"msedge") == 0) lstrcpynW(out, L"Edge", cap);
+    else if (_wcsicmp(tmp, L"firefox") == 0) lstrcpynW(out, L"Firefox", cap);
+    else if (_wcsicmp(tmp, L"brave") == 0) lstrcpynW(out, L"Brave", cap);
+    else if (_wcsicmp(tmp, L"SpotifyAB.SpotifyMusic") == 0 || _wcsicmp(tmp, L"spotify") == 0) lstrcpynW(out, L"Spotify", cap);
+    else if (_wcsicmp(tmp, L"vlc") == 0) lstrcpynW(out, L"VLC", cap);
+    else if (_wcsicmp(tmp, L"mpv") == 0) lstrcpynW(out, L"mpv", cap);
+    else {
+        lstrcpynW(out, tmp, cap);
+        if (out[0] >= L'a' && out[0] <= L'z') out[0] = (wchar_t)(out[0] - 32);
+    }
+}
+
+static void MediaTrimCopy(wchar_t* dst, int cap, const wchar_t* src) {
+    if (!src) { dst[0] = L'\0'; return; }
+    while (*src == L' ' || *src == L'\t' || *src == L'\r' || *src == L'\n') src++;
+    int n = 0;
+    while (src[n] && n < cap - 1) {
+        wchar_t c = src[n];
+        dst[n] = (c == L'\r' || c == L'\n' || c == L'\t') ? L' ' : c;
+        n++;
+    }
+    while (n > 0 && dst[n - 1] == L' ') n--;
+    dst[n] = L'\0';
+}
+
+static DWORD WINAPI MediaRefreshThreadProc(LPVOID param) {
+    DWORD delayMs = (DWORD)(UINT_PTR)param;
+    if (delayMs > 0) Sleep(delayMs);
+
+    int hasSession = 0, playing = 0;
+    wchar_t title[160] = L"";
+    wchar_t artist[128] = L"";
+    wchar_t app[64] = L"";
+
+    if (SmtcLoadCombase()) {
+        HRESULT hrInit = g_pRoInitialize(1 /* RO_INIT_MULTITHREADED */);
+        int didInit = SUCCEEDED(hrInit);
+        if (didInit || hrInit == RPC_E_CHANGED_MODE) {
+            static const wchar_t kClass[] = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
+            OM_HSTRING_HEADER hdr;
+            OM_HSTRING hClass = NULL;
+            if (SUCCEEDED(g_pWinCreateStrRef(kClass, (UINT32)(sizeof(kClass) / sizeof(wchar_t) - 1), &hdr, &hClass)) && hClass) {
+                OM_ISmtcMgrStatics* pStatics = NULL;
+                if (SUCCEEDED(g_pRoGetActivationFactory(hClass, &K_IID_ISmtcMgrStatics, (void**)&pStatics)) && pStatics) {
+                    OM_IAsyncOp* opMgr = NULL;
+                    if (SUCCEEDED(pStatics->lpVtbl->RequestAsync(pStatics, &opMgr)) && opMgr) {
+                        OM_ISmtcMgr* pMgr = NULL;
+                        if (SmtcWaitAsyncOp(opMgr, (void**)&pMgr) && pMgr) {
+                            OM_ISmtcSession* pSess = NULL;
+                            if (SUCCEEDED(pMgr->lpVtbl->GetCurrentSession(pMgr, (void**)&pSess)) && pSess) {
+                                hasSession = 1;
+                                OM_HSTRING hApp = NULL;
+                                if (SUCCEEDED(pSess->lpVtbl->get_SourceAppUserModelId(pSess, &hApp)) && hApp) {
+                                    UINT32 len = 0;
+                                    PCWSTR buf = g_pWinGetStrBuf(hApp, &len);
+                                    if (buf && len > 0) SmtcHumanizeApp(buf, app, 64);
+                                    g_pWinDeleteStr(hApp);
+                                }
+                                OM_ISmtcPlaybackInfo* pPb = NULL;
+                                if (SUCCEEDED(pSess->lpVtbl->GetPlaybackInfo(pSess, &pPb)) && pPb) {
+                                    int pbStatus = 0;
+                                    if (SUCCEEDED(pPb->lpVtbl->get_PlaybackStatus(pPb, &pbStatus))) {
+                                        playing = (pbStatus == 4) ? 1 : 0;
+                                    }
+                                    pPb->lpVtbl->Release(pPb);
+                                }
+                                OM_IAsyncOp* opProps = NULL;
+                                if (SUCCEEDED(pSess->lpVtbl->TryGetMediaPropertiesAsync(pSess, &opProps)) && opProps) {
+                                    OM_ISmtcMediaProps* pProps = NULL;
+                                    if (SmtcWaitAsyncOp(opProps, (void**)&pProps) && pProps) {
+                                        OM_HSTRING hTitle = NULL, hArtist = NULL;
+                                        if (SUCCEEDED(pProps->lpVtbl->get_Title(pProps, &hTitle)) && hTitle) {
+                                            UINT32 l = 0;
+                                            PCWSTR b = g_pWinGetStrBuf(hTitle, &l);
+                                            if (b && l > 0) MediaTrimCopy(title, 160, b);
+                                            g_pWinDeleteStr(hTitle);
+                                        }
+                                        if (SUCCEEDED(pProps->lpVtbl->get_Artist(pProps, &hArtist)) && hArtist) {
+                                            UINT32 l = 0;
+                                            PCWSTR b = g_pWinGetStrBuf(hArtist, &l);
+                                            if (b && l > 0) MediaTrimCopy(artist, 128, b);
+                                            g_pWinDeleteStr(hArtist);
+                                        }
+                                        pProps->lpVtbl->Release(pProps);
+                                    }
+                                    opProps->lpVtbl->Release(opProps);
+                                }
+                                pSess->lpVtbl->Release(pSess);
+                            }
+                            pMgr->lpVtbl->Release(pMgr);
+                        }
+                        opMgr->lpVtbl->Release(opMgr);
+                    }
+                    pStatics->lpVtbl->Release(pStatics);
+                }
+            }
+            if (didInit) g_pRoUninitialize();
+        }
+    }
+
+    int changed = 0;
+    EnterCriticalSection(&g_mediaLock);
+    if (g_mediaHasSession != hasSession ||
+        g_mediaPlaying != playing ||
+        lstrcmpW(g_mediaTitle, title) != 0 ||
+        lstrcmpW(g_mediaArtist, artist) != 0 ||
+        lstrcmpW(g_mediaApp, app) != 0) {
+        g_mediaHasSession = hasSession;
+        g_mediaPlaying = playing;
+        lstrcpynW(g_mediaTitle, title, 160);
+        lstrcpynW(g_mediaArtist, artist, 128);
+        lstrcpynW(g_mediaApp, app, 64);
+        if (hasSession && title[0]) {
+            if (artist[0] && lstrlenW(title) + lstrlenW(artist) <= 32) {
+                wsprintfW(g_mediaPillTxt, L"%s \u2013 %s", artist, title);
+            } else {
+                lstrcpynW(g_mediaPillTxt, title, 96);
+            }
+        } else {
+            g_mediaPillTxt[0] = L'\0';
+        }
+        g_mediaPillW = 0;
+        changed = 1;
+    }
+    LeaveCriticalSection(&g_mediaLock);
+
+    InterlockedExchange(&g_mediaRefreshing, 0);
+    if (changed && g_hwndBar) {
+        PostMessageW(g_hwndBar, WM_APP_MEDIA_UPDATED, 0, 0);
+    }
+    return 0;
+}
+
+static void RefreshMediaDelayedAsync(DWORD delayMs) {
+    if (InterlockedCompareExchange(&g_mediaRefreshing, 1, 0) != 0) return;
+    g_mediaLastTick = GetTickCount();
+    HANDLE ht = CreateThread(NULL, 128 * 1024, MediaRefreshThreadProc,
+                             (LPVOID)(UINT_PTR)delayMs, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (ht) CloseHandle(ht);
+    else InterlockedExchange(&g_mediaRefreshing, 0);
+}
+
+static void RefreshMediaAsync(void) {
+    RefreshMediaDelayedAsync(0);
+}
+
 // Minimal ABI-compatible subset of IP_ADAPTER_ADDRESSES for dynamic iphlpapi.dll loading
 typedef struct _MIN_AA {
     union {
@@ -2411,6 +2744,15 @@ static int UpdateSystemStats(void) {
 
     // Master Volume (Core Audio IAudioEndpointVolume — zero subprocess, zero extra thread)
     if (AudioRefreshState()) changed = 1;
+
+    // Low-frequency coalesced SMTC refresh (4s on AC / 8s on battery)
+    {
+        DWORD now = GetTickCount();
+        DWORD interval = g_statsTimerOnBat ? 8000 : 4000;
+        if (now - g_mediaLastTick >= interval) {
+            RefreshMediaAsync();
+        }
+    }
     return changed;
 }
 
@@ -2787,9 +3129,7 @@ static const char* BarHitTest(int x, int y) {
     if (PtInRect(&g_rcTopClock, pt)) return "clock";
     if (PtInRect(&g_rcFocus, pt)) return "focus";
     if (PtInRect(&g_rcCtrl, pt)) return "ctrl";
-    if (PtInRect(&g_rcMediaPrev, pt)) return "mprev";
-    if (PtInRect(&g_rcMediaPlay, pt)) return "mplay";
-    if (PtInRect(&g_rcMediaNext, pt)) return "mnext";
+    if (PtInRect(&g_rcTopMedia, pt)) return "media";
     if (PtInRect(&g_rcTopVol, pt)) return "vol";
     if (PtInRect(&g_rcTopNet, pt)) return "net";
 
@@ -2828,9 +3168,7 @@ static void ParseHoverState(const char* id) {
     else if (strcmp(id, "bat") == 0)   { g_hoverKind = HOV_BAT; g_hoverIdx = -1; }
     else if (strcmp(id, "focus") == 0) { g_hoverKind = HOV_FOCUS; g_hoverIdx = -1; }
     else if (strcmp(id, "ctrl") == 0)  { g_hoverKind = HOV_CTRL; g_hoverIdx = -1; }
-    else if (strcmp(id, "mprev") == 0) { g_hoverKind = HOV_MEDIA_PREV; g_hoverIdx = -1; }
-    else if (strcmp(id, "mplay") == 0) { g_hoverKind = HOV_MEDIA_PLAY; g_hoverIdx = -1; }
-    else if (strcmp(id, "mnext") == 0) { g_hoverKind = HOV_MEDIA_NEXT; g_hoverIdx = -1; }
+    else if (strcmp(id, "media") == 0) { g_hoverKind = HOV_MEDIA; g_hoverIdx = -1; }
     else if (strcmp(id, "vol") == 0)   { g_hoverKind = HOV_VOL; g_hoverIdx = -1; }
     else if (strcmp(id, "net") == 0)   { g_hoverKind = HOV_NET; g_hoverIdx = -1; }
     else if (strncmp(id, "ext:", 4) == 0) { g_hoverKind = HOV_EXT; g_hoverIdx = atoi(id + 4); }
@@ -3105,112 +3443,37 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
             lstrcpynW(g_netLastLabel, netLbl, 24);
         }
 
-        int btnW = Px(18);
-        int mediaW = btnW * 3;
-        int volSegW = g_volTxtW + Px(12);
+        int volPillW = g_volTxtW + Px(14);
         int dotSz = Px(6);
         int netSegW = Px(7) + dotSz + Px(4) + g_netTxtW + Px(7);
         int pillGap = Px(6);
-        int audioPillW = Px(4) + mediaW + Px(1) + volSegW + Px(2);
         int netPillW = netSegW + Px(2);
-        int stripW = audioPillW + pillGap + netPillW;
+        int stripW = volPillW + pillGap + netPillW;
 
         if (rx - stripW > g_rcApps.right + Px(12)) {
             int sTop = Px(3);
             int sBot = h - Px(3);
             RECT netPill = { rx - netPillW, sTop, rx, sBot };
-            RECT sr = { netPill.left - pillGap - audioPillW, sTop, netPill.left - pillGap, sBot };
-            g_rcStrip = sr;
-
-            // Pill 1: Media + Master Volume (separate from Network/WARP)
-            FillRect(hdc, &sr, g_brCard);
-            {
-                HPEN oldP = (HPEN)SelectObject(hdc, g_quickVisible ? g_penAccent : g_penBorder);
-                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                Rectangle(hdc, sr.left, sr.top, sr.right, sr.bottom);
-                SelectObject(hdc, oldBr);
-                SelectObject(hdc, oldP);
-            }
+            RECT volPill = { netPill.left - pillGap - volPillW, sTop, netPill.left - pillGap, sBot };
 
             HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
             HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
-            int cyMid = h / 2;
 
-            // 1) Media controls: |<  >/||  >| (crisp vector GDI icons, 0 extra GDI objects)
-            int mx = sr.left + Px(3);
-            RECT rPrev = { mx, 0, mx + btnW, h };
-            RECT rPlay = { mx + btnW, 0, mx + btnW * 2, h };
-            RECT rNext = { mx + btnW * 2, 0, mx + btnW * 3, h };
-            g_rcMediaPrev = rPrev;
-            g_rcMediaPlay = rPlay;
-            g_rcMediaNext = rNext;
-
-            if (hKind == HOV_MEDIA_PREV) {
-                RECT hr = { rPrev.left + Px(1), sTop + 1, rPrev.right - Px(1), sBot - 1 };
-                FillRect(hdc, &hr, g_brHover);
-            } else if (hKind == HOV_MEDIA_PLAY) {
-                RECT hr = { rPlay.left + Px(1), sTop + 1, rPlay.right - Px(1), sBot - 1 };
-                FillRect(hdc, &hr, g_brHover);
-            } else if (hKind == HOV_MEDIA_NEXT) {
-                RECT hr = { rNext.left + Px(1), sTop + 1, rNext.right - Px(1), sBot - 1 };
-                FillRect(hdc, &hr, g_brHover);
-            }
-
-            HBRUSH oldBrM = (HBRUSH)SelectObject(hdc, dcBr);
-            HPEN oldPM = (HPEN)SelectObject(hdc, nullPen);
-            int iconH = Px(4);
-
-            // Prev icon: |<
-            {
-                int cx = (rPrev.left + rPrev.right) / 2;
-                COLORREF col = (hKind == HOV_MEDIA_PREV) ? COL_CYAN : COL_TITLE;
-                SetDCBrushColor(hdc, col);
-                Rectangle(hdc, cx - Px(4), cyMid - iconH, cx - Px(2), cyMid + iconH + 1);
-                POINT tri[3] = { { cx - Px(2), cyMid }, { cx + Px(3), cyMid - iconH }, { cx + Px(3), cyMid + iconH } };
-                Polygon(hdc, tri, 3);
-            }
-            // Play/Pause icon: >|
-            {
-                int cx = (rPlay.left + rPlay.right) / 2;
-                COLORREF col = (hKind == HOV_MEDIA_PLAY) ? COL_CYAN : COL_ACCENT;
-                SetDCBrushColor(hdc, col);
-                POINT tri[3] = { { cx - Px(4), cyMid - iconH }, { cx + Px(1), cyMid }, { cx - Px(4), cyMid + iconH } };
-                Polygon(hdc, tri, 3);
-                Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(3), cyMid + iconH + 1);
-                Rectangle(hdc, cx + Px(4), cyMid - iconH, cx + Px(5), cyMid + iconH + 1);
-            }
-            // Next icon: >|
-            {
-                int cx = (rNext.left + rNext.right) / 2;
-                COLORREF col = (hKind == HOV_MEDIA_NEXT) ? COL_CYAN : COL_TITLE;
-                SetDCBrushColor(hdc, col);
-                POINT tri[3] = { { cx - Px(3), cyMid - iconH }, { cx + Px(2), cyMid }, { cx - Px(3), cyMid + iconH } };
-                Polygon(hdc, tri, 3);
-                Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(4), cyMid + iconH + 1);
-            }
-            SelectObject(hdc, oldPM);
-            SelectObject(hdc, oldBrM);
-
-            // Divider 1
-            int div1X = mx + mediaW;
-            {
-                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
-                MoveToEx(hdc, div1X, sTop + Px(3), NULL);
-                LineTo(hdc, div1X, sBot - Px(3));
-                SelectObject(hdc, oldP);
-            }
-
-            // 2) Master Volume section (wheel ±4%, left-click mute, right-click audio flyout)
-            RECT rVol = { div1X + 1, 0, sr.right - 1, h };
+            // Pill 1: Master Volume (independent pill — wheel ±4%, left-click mute, right-click audio flyout)
+            RECT rVol = { volPill.left, 0, volPill.right, h };
             g_rcTopVol = rVol;
-            if (hKind == HOV_VOL) {
-                RECT hr = { rVol.left, sTop + 1, rVol.right, sBot - 1 };
-                FillRect(hdc, &hr, g_brHover);
+            FillRect(hdc, &volPill, (hKind == HOV_VOL) ? g_brHover : g_brCard);
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, (g_quickVisible || hKind == HOV_VOL) ? g_penAccent : g_penBorder);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, volPill.left, volPill.top, volPill.right, volPill.bottom);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldP);
             }
             COLORREF volCol = g_volMuted ? COL_CRIT : ((hKind == HOV_VOL) ? COL_CYAN : COL_FG);
             DrawTextCellFastSz(hdc, g_volTxt, volLen, g_volTxtW, barCy, &rVol, volCol, DT_CENTER);
 
-            // Pill 2: Network + Cloudflare WARP (independent pill right of Audio/Media)
+            // Pill 2: Network + Cloudflare WARP (independent pill right of Volume)
             RECT rNet = { netPill.left, 0, netPill.right, h };
             g_rcTopNet = rNet;
             FillRect(hdc, &netPill, (hKind == HOV_NET) ? g_brHover : g_brCard);
@@ -3239,8 +3502,8 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
 
             int dx = rNet.left + Px(6);
             int dy = (h - dotSz) / 2;
-            oldBrM = (HBRUSH)SelectObject(hdc, dcBr);
-            oldPM = (HPEN)SelectObject(hdc, nullPen);
+            HBRUSH oldBrM = (HBRUSH)SelectObject(hdc, dcBr);
+            HPEN oldPM = (HPEN)SelectObject(hdc, nullPen);
             SetDCBrushColor(hdc, dotCol);
             Ellipse(hdc, dx, dy, dx + dotSz, dy + dotSz);
             SelectObject(hdc, oldPM);
@@ -3249,12 +3512,73 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
             RECT netTr = { dx + dotSz + Px(4), 0, rNet.right - Px(4), h };
             DrawTextCellFastSz(hdc, netLbl, netLen, g_netTxtW, barCy, &netTr, lblCol, DT_LEFT);
 
-            rx = sr.left - rGap;
+            rx = volPill.left - pillGap;
+
+            // Pill 3: Omarchy-style Media pill (♪ Track Title or subtle ♪ icon when idle)
+            int mHas = 0, mPlaying = 0;
+            wchar_t mTxt[96];
+            EnterCriticalSection(&g_mediaLock);
+            mHas = g_mediaHasSession;
+            mPlaying = g_mediaPlaying;
+            lstrcpynW(mTxt, g_mediaPillTxt, 96);
+            LeaveCriticalSection(&g_mediaLock);
+
+            int mLen = lstrlenW(mTxt);
+            int noteW = Px(10);
+            int maxTxtAvail = rx - (g_rcApps.right + Px(16)) - Px(28);
+            int mediaPillW = Px(24);
+            int showText = 0;
+            int drawTxtW = 0;
+
+            if (mHas && mLen > 0 && maxTxtAvail > Px(40)) {
+                if (g_mediaPillW == 0 || lstrcmpW(g_mediaLastPillTxt, mTxt) != 0) {
+                    SIZE sz;
+                    GetTextExtentPoint32W(hdc, mTxt, mLen, &sz);
+                    g_mediaPillW = sz.cx;
+                    lstrcpynW(g_mediaLastPillTxt, mTxt, 96);
+                }
+                int maxCap = Px(168);
+                if (maxCap > maxTxtAvail) maxCap = maxTxtAvail;
+                drawTxtW = (g_mediaPillW > maxCap) ? maxCap : g_mediaPillW;
+                mediaPillW = Px(7) + noteW + Px(4) + drawTxtW + Px(8);
+                showText = 1;
+            }
+
+            if (rx - mediaPillW > g_rcApps.right + Px(12)) {
+                RECT mediaPill = { rx - mediaPillW, sTop, rx, sBot };
+                RECT rMedia = { mediaPill.left, 0, mediaPill.right, h };
+                g_rcTopMedia = rMedia;
+                FillRect(hdc, &mediaPill, (hKind == HOV_MEDIA) ? g_brHover : g_brCard);
+                {
+                    HPEN oldP = (HPEN)SelectObject(hdc, (g_mediaVisible || hKind == HOV_MEDIA) ? g_penAccent : g_penBorder);
+                    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    Rectangle(hdc, mediaPill.left, mediaPill.top, mediaPill.right, mediaPill.bottom);
+                    SelectObject(hdc, oldBr);
+                    SelectObject(hdc, oldP);
+                }
+
+                // Crisp music note glyph (♪)
+                HFONT oldFm = (HFONT)SelectObject(hdc, g_fontIcon);
+                COLORREF noteCol = mPlaying ? COL_CYAN : ((hKind == HOV_MEDIA || g_mediaVisible) ? COL_ACCENT : COL_MUTED2);
+                SetTextColor(hdc, noteCol);
+                RECT noteRc = showText
+                    ? (RECT){ mediaPill.left + Px(6), 0, mediaPill.left + Px(6) + noteW + Px(2), h }
+                    : (RECT){ mediaPill.left, 0, mediaPill.right, h };
+                DrawTextW(hdc, L"\u266A", 1, &noteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, oldFm);
+
+                if (showText) {
+                    RECT txtRc = { mediaPill.left + Px(7) + noteW + Px(4), 0, mediaPill.right - Px(7), h };
+                    COLORREF txtCol = mPlaying ? ((hKind == HOV_MEDIA) ? COL_CYAN : COL_FG) : COL_MUTED2;
+                    SetTextColor(hdc, txtCol);
+                    DrawTextW(hdc, mTxt, mLen, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+                rx = mediaPill.left - rGap;
+            } else {
+                ZeroMemory(&g_rcTopMedia, sizeof(RECT));
+            }
         } else {
-            ZeroMemory(&g_rcStrip, sizeof(RECT));
-            ZeroMemory(&g_rcMediaPrev, sizeof(RECT));
-            ZeroMemory(&g_rcMediaPlay, sizeof(RECT));
-            ZeroMemory(&g_rcMediaNext, sizeof(RECT));
+            ZeroMemory(&g_rcTopMedia, sizeof(RECT));
             ZeroMemory(&g_rcTopVol, sizeof(RECT));
             ZeroMemory(&g_rcTopNet, sizeof(RECT));
         }
@@ -3336,6 +3660,8 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
 
 static void ToggleQuickFlyout(void);
 static void HideQuickFlyout(void);
+static void ToggleMediaPopup(void);
+static void HideMediaPopup(void);
 static void ToggleBatteryFlyout(void);
 static void HideBatteryFlyout(void);
 static void ToggleClipboardPicker(void);
@@ -3814,6 +4140,11 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
 
+        case WM_APP_MEDIA_UPDATED:
+            InvalidateTopBar();
+            if (g_mediaVisible && g_hwndMedia) InvalidateRect(g_hwndMedia, NULL, FALSE);
+            return 0;
+
         case WM_APP_TOGGLE_CTRL:
             ToggleControl();
             return 0;
@@ -3929,7 +4260,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEWHEEL: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             ScreenToClient(hwnd, &pt);
-            if (PtInRect(&g_rcTopVol, pt) || PtInRect(&g_rcStrip, pt)) {
+            if (PtInRect(&g_rcTopVol, pt)) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 AudioStepVolume(delta > 0 ? 4 : -4);
                 return 0;
@@ -3940,7 +4271,10 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN: {
             int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
             const char* id = BarHitTest(x, y);
-            if (strcmp(id, "vol") == 0) {
+            if (strcmp(id, "media") == 0) {
+                SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+                RefreshMediaDelayedAsync(280);
+            } else if (strcmp(id, "vol") == 0) {
                 ToggleQuickFlyout();
             } else if (strcmp(id, "net") == 0) {
                 ShellOpen(L"ms-settings:network-wifi", NULL, NULL);
@@ -3974,12 +4308,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ToggleBatteryFlyout();
             } else if (strcmp(id, "clock") == 0) {
                 ToggleCalendarPopup();
-            } else if (strcmp(id, "mprev") == 0) {
-                SendMediaKey(VK_MEDIA_PREV_TRACK);
-            } else if (strcmp(id, "mplay") == 0) {
-                SendMediaKey(VK_MEDIA_PLAY_PAUSE);
-            } else if (strcmp(id, "mnext") == 0) {
-                SendMediaKey(VK_MEDIA_NEXT_TRACK);
+            } else if (strcmp(id, "media") == 0) {
+                ToggleMediaPopup();
             } else if (strcmp(id, "vol") == 0) {
                 AudioToggleMute();
             } else if (strcmp(id, "net") == 0) {
@@ -6727,8 +7057,8 @@ static void PositionQuickFlyout(void) {
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = wa.right - w - Px(12);
-    if (g_rcStrip.right > g_rcStrip.left) {
-        x = g_rcStrip.right - w;
+    if (g_rcTopVol.right > g_rcTopVol.left) {
+        x = g_rcTopVol.right - w;
         if (x < wa.left + Px(8)) x = wa.left + Px(8);
         if (x + w > wa.right - Px(8)) x = wa.right - w - Px(8);
     }
@@ -6762,6 +7092,7 @@ static void HideQuickFlyout(void) {
     if (GetCapture() == g_hwndQuick) ReleaseCapture();
     ShowWindow(g_hwndQuick, SW_HIDE);
     BackBufFree(&g_bbQuick);
+    BackBufFree(&g_bbMedia);
     InvalidateTopBar();
     TrimWorkingSet();
 }
@@ -7084,6 +7415,275 @@ static LRESULT CALLBACK QuickProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
             PaintQuickFlyout(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Omarchy-style Media Player Popup (Lazy, 0 timers when closed) ----------------
+enum { MHOV_NONE = 0, MHOV_PREV, MHOV_PLAY, MHOV_NEXT };
+
+static void PositionMediaPopup(void) {
+    if (!g_hwndMedia) return;
+    int w = Px(296);
+    int h = Px(148);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(12);
+    if (g_rcTopMedia.right > g_rcTopMedia.left) {
+        x = g_rcTopMedia.right - w;
+        if (x < wa.left + Px(8)) x = wa.left + Px(8);
+        if (x + w > wa.right - Px(8)) x = wa.right - w - Px(8);
+    }
+    int y = wa.top + Px(6);
+    SetWindowPos(g_hwndMedia, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+static HWND EnsureMediaWindow(void) {
+    if (!g_hwndMedia) {
+        g_hwndMedia = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyMediaWnd", L"Media Player",
+            WS_POPUP,
+            0, 0, Px(296), Px(148),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndMedia;
+}
+
+static void HideMediaPopup(void) {
+    if (!g_mediaVisible) return;
+    g_mediaVisible = 0;
+    g_mediaHover = MHOV_NONE;
+    if (g_hwndMedia) ShowWindow(g_hwndMedia, SW_HIDE);
+    BackBufFree(&g_bbMedia);
+    InvalidateTopBar();
+    TrimWorkingSet();
+}
+
+static void ShowMediaPopup(void) {
+    if (g_mediaVisible) { HideMediaPopup(); return; }
+    if (!EnsureMediaWindow()) return;
+    RefreshMediaAsync();
+    g_mediaHover = MHOV_NONE;
+    g_mediaVisible = 1;
+    PositionMediaPopup();
+    ShowWindow(g_hwndMedia, SW_SHOW);
+    ForceForegroundWindow(g_hwndMedia);
+    SetFocus(g_hwndMedia);
+    InvalidateRect(g_hwndMedia, NULL, FALSE);
+    InvalidateTopBar();
+}
+
+static void ToggleMediaPopup(void) {
+    if (g_mediaVisible) HideMediaPopup();
+    else ShowMediaPopup();
+}
+
+static int MediaHitTest(int x, int y) {
+    POINT pt = { x, y };
+    if (PtInRect(&g_mRcPrev, pt)) return MHOV_PREV;
+    if (PtInRect(&g_mRcPlay, pt)) return MHOV_PLAY;
+    if (PtInRect(&g_mRcNext, pt)) return MHOV_NEXT;
+    return MHOV_NONE;
+}
+
+static void PaintMediaPopup(HWND hwnd, HDC hdcOut) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC hdc = BackBufEnsure(&g_bbMedia, hdcOut, w, h);
+    if (!hdc) return;
+
+    FillRect(hdc, &rc, g_brBg);
+    SetBkMode(hdc, TRANSPARENT);
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, w, h);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldP);
+    }
+
+    int mHas = 0, mPlaying = 0;
+    wchar_t title[160], artist[128], app[64];
+    EnterCriticalSection(&g_mediaLock);
+    mHas = g_mediaHasSession;
+    mPlaying = g_mediaPlaying;
+    lstrcpynW(title, g_mediaTitle, 160);
+    lstrcpynW(artist, g_mediaArtist, 128);
+    lstrcpynW(app, g_mediaApp, 64);
+    LeaveCriticalSection(&g_mediaLock);
+
+    HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+    HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+
+    int padX = Px(16);
+    int curY = Px(13);
+
+    // Header row: status dot + NOW PLAYING / PAUSED / MEDIA CONTROLS  |  Source App
+    int dotSz = Px(7);
+    int dy = curY + (Px(14) - dotSz) / 2;
+    COLORREF dotCol = mPlaying ? COL_CYAN : (mHas ? COL_ACCENT : COL_MUTED);
+    HBRUSH oldBrD = (HBRUSH)SelectObject(hdc, dcBr);
+    HPEN oldPD = (HPEN)SelectObject(hdc, nullPen);
+    SetDCBrushColor(hdc, dotCol);
+    Ellipse(hdc, padX, dy, padX + dotSz, dy + dotSz);
+    SelectObject(hdc, oldPD);
+    SelectObject(hdc, oldBrD);
+
+    const wchar_t* stateLbl = mPlaying ? L"NOW PLAYING" : (mHas ? L"PAUSED" : L"MEDIA CONTROLS");
+    RECT stR = { padX + dotSz + Px(7), curY, w / 2 + Px(20), curY + Px(14) };
+    DrawTextCell(hdc, g_fontSub, stateLbl, &stR, mPlaying ? COL_CYAN : COL_MUTED2, DT_LEFT);
+
+    if (mHas && app[0]) {
+        RECT appR = { w / 2, curY, w - padX, curY + Px(14) };
+        DrawTextCell(hdc, g_fontSub, app, &appR, COL_MUTED2, DT_RIGHT | DT_END_ELLIPSIS);
+    }
+    curY += Px(24);
+
+    // Full Track Title
+    const wchar_t* dispTitle = (mHas && title[0]) ? title : L"No active media session";
+    RECT titleR = { padX, curY, w - padX, curY + Px(22) };
+    DrawTextCell(hdc, g_fontHead, dispTitle, &titleR, mHas ? COL_FG : COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+    curY += Px(24);
+
+    // Artist
+    const wchar_t* dispArtist = (mHas && artist[0]) ? artist : (mHas ? L"Unknown artist" : L"Use controls below to send media keys");
+    RECT artR = { padX, curY, w - padX, curY + Px(18) };
+    DrawTextCell(hdc, g_fontRow, dispArtist, &artR, (mHas && mPlaying) ? COL_CYAN : COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+    curY += Px(28);
+
+    // Separator
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        MoveToEx(hdc, padX, curY, NULL);
+        LineTo(hdc, w - padX, curY);
+        SelectObject(hdc, oldP);
+    }
+    curY += Px(13);
+
+    // Crisp vector transport buttons: Prev | Play/Pause | Next
+    int btnGap = Px(10);
+    int btnH = Px(34);
+    int playW = Px(92);
+    int sideW = (w - padX * 2 - playW - btnGap * 2) / 2;
+
+    g_mRcPrev = (RECT){ padX, curY, padX + sideW, curY + btnH };
+    g_mRcPlay = (RECT){ g_mRcPrev.right + btnGap, curY, g_mRcPrev.right + btnGap + playW, curY + btnH };
+    g_mRcNext = (RECT){ g_mRcPlay.right + btnGap, curY, g_mRcPlay.right + btnGap + sideW, curY + btnH };
+
+    RECT* btns[3] = { &g_mRcPrev, &g_mRcPlay, &g_mRcNext };
+    int hovIds[3] = { MHOV_PREV, MHOV_PLAY, MHOV_NEXT };
+    for (int i = 0; i < 3; i++) {
+        int hov = (g_mediaHover == hovIds[i]);
+        int isPlay = (i == 1);
+        FillRect(hdc, btns[i], hov ? g_brHover : (isPlay ? g_brSel : g_brCard));
+        HPEN oldP = (HPEN)SelectObject(hdc, (hov || isPlay) ? g_penAccent : g_penBorder);
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, btns[i]->left, btns[i]->top, btns[i]->right, btns[i]->bottom);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldP);
+    }
+
+    int cyMid = curY + btnH / 2;
+    int iconH = Px(6);
+    oldBrD = (HBRUSH)SelectObject(hdc, dcBr);
+    oldPD = (HPEN)SelectObject(hdc, nullPen);
+
+    // Prev icon: |<
+    {
+        int cx = (g_mRcPrev.left + g_mRcPrev.right) / 2;
+        SetDCBrushColor(hdc, (g_mediaHover == MHOV_PREV) ? COL_CYAN : COL_TITLE);
+        Rectangle(hdc, cx - Px(5), cyMid - iconH, cx - Px(2), cyMid + iconH + 1);
+        POINT tri[3] = { { cx - Px(2), cyMid }, { cx + Px(5), cyMid - iconH }, { cx + Px(5), cyMid + iconH } };
+        Polygon(hdc, tri, 3);
+    }
+    // Play/Pause icon (reflects live SMTC playback state!)
+    {
+        int cx = (g_mRcPlay.left + g_mRcPlay.right) / 2;
+        SetDCBrushColor(hdc, (g_mediaHover == MHOV_PLAY) ? COL_CYAN : COL_ACCENT);
+        if (mPlaying) {
+            Rectangle(hdc, cx - Px(5), cyMid - iconH, cx - Px(1), cyMid + iconH + 1);
+            Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(6), cyMid + iconH + 1);
+        } else {
+            POINT tri[3] = { { cx - Px(4), cyMid - iconH }, { cx + Px(6), cyMid }, { cx - Px(4), cyMid + iconH } };
+            Polygon(hdc, tri, 3);
+        }
+    }
+    // Next icon: >|
+    {
+        int cx = (g_mRcNext.left + g_mRcNext.right) / 2;
+        SetDCBrushColor(hdc, (g_mediaHover == MHOV_NEXT) ? COL_CYAN : COL_TITLE);
+        POINT tri[3] = { { cx - Px(5), cyMid - iconH }, { cx + Px(2), cyMid }, { cx - Px(5), cyMid + iconH } };
+        Polygon(hdc, tri, 3);
+        Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(5), cyMid + iconH + 1);
+    }
+    SelectObject(hdc, oldPD);
+    SelectObject(hdc, oldBrD);
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+}
+
+static LRESULT CALLBACK MediaProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_mediaVisible) HideMediaPopup();
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) HideMediaPopup();
+            else if (wp == VK_SPACE) { SendMediaKey(VK_MEDIA_PLAY_PAUSE); RefreshMediaDelayedAsync(280); }
+            else if (wp == VK_LEFT)  { SendMediaKey(VK_MEDIA_PREV_TRACK); RefreshMediaDelayedAsync(280); }
+            else if (wp == VK_RIGHT) { SendMediaKey(VK_MEDIA_NEXT_TRACK); RefreshMediaDelayedAsync(280); }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            int hov = MediaHitTest((short)LOWORD(lp), (short)HIWORD(lp));
+            if (hov != g_mediaHover) {
+                g_mediaHover = hov;
+                InvalidateRect(hwnd, NULL, FALSE);
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetCursor(LoadCursorW(NULL, hov ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_mediaHover != MHOV_NONE) {
+                g_mediaHover = MHOV_NONE;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            int hov = MediaHitTest((short)LOWORD(lp), (short)HIWORD(lp));
+            if (hov == MHOV_PREV) {
+                SendMediaKey(VK_MEDIA_PREV_TRACK);
+                RefreshMediaDelayedAsync(280);
+            } else if (hov == MHOV_PLAY) {
+                SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+                RefreshMediaDelayedAsync(280);
+            } else if (hov == MHOV_NEXT) {
+                SendMediaKey(VK_MEDIA_NEXT_TRACK);
+                RefreshMediaDelayedAsync(280);
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintMediaPopup(hwnd, hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -9133,6 +9733,7 @@ static void QuitAll(void) {
     if (g_hwndTerm) DestroyWindow(g_hwndTerm);
     if (g_hwndProcMon) DestroyWindow(g_hwndProcMon);
     if (g_hwndQuick) DestroyWindow(g_hwndQuick);
+    if (g_hwndMedia) DestroyWindow(g_hwndMedia);
     if (g_hwndBat) DestroyWindow(g_hwndBat);
     if (g_hwndClip) DestroyWindow(g_hwndClip);
     if (g_hwndEmoji) DestroyWindow(g_hwndEmoji);
@@ -9198,6 +9799,7 @@ static void FreeGdiResources(void) {
     BackBufFree(&g_bbTerm);
     BackBufFree(&g_bbPm);
     BackBufFree(&g_bbQuick);
+    BackBufFree(&g_bbMedia);
     BackBufFree(&g_bbBat);
     BackBufFree(&g_bbClip);
     BackBufFree(&g_bbEmoji);
@@ -9377,6 +9979,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     InitializeCriticalSection(&g_expLock);
     InitializeCriticalSection(&g_extLock);
     InitializeCriticalSection(&g_netLock);
+    InitializeCriticalSection(&g_mediaLock);
 
     InitGdiResources();
     UpdateSystemStats();
@@ -9428,6 +10031,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
 
     wc.lpfnWndProc = QuickProc;
     wc.lpszClassName = L"OmarchyQuickWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = MediaProc;
+    wc.lpszClassName = L"OmarchyMediaWnd";
     RegisterClassExW(&wc);
 
     wc.lpfnWndProc = BatteryProc;
@@ -9512,6 +10119,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
 
     // One-shot initial Network / WARP status fetch (exits immediately, 0 idle thread)
     RefreshNetAndWarpAsync();
+    // One-shot initial SMTC media status fetch (exits immediately, 0 idle thread)
+    RefreshMediaAsync();
 
     g_evThread = CreateThread(NULL, 128 * 1024, EventThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     g_wsThread = CreateThread(NULL, 128 * 1024, WsThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -9563,6 +10172,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     DeleteCriticalSection(&g_expLock);
     DeleteCriticalSection(&g_extLock);
     DeleteCriticalSection(&g_netLock);
+    DeleteCriticalSection(&g_mediaLock);
     if (g_comInited) CoUninitialize();
     CloseHandle(hMutex);
     return 0;
