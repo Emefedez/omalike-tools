@@ -128,7 +128,8 @@ switch ($Action.ToLowerInvariant()) {
         $due = [DateTime]::Now.AddMinutes([int]$mins)
         $list = @()
         if (Test-Path $RemindersFile) {
-            $list = @(Get-Content -Raw $RemindersFile | ConvertFrom-Json)
+            $parsed = Get-Content -Raw $RemindersFile | ConvertFrom-Json
+            if ($parsed) { $list = @($parsed) }
         }
         $list += [pscustomobject]@{ due = $due.ToString('o'); message = $msg }
         $list | ConvertTo-Json -Depth 3 | Set-Content -Path $RemindersFile -Encoding UTF8
@@ -162,7 +163,7 @@ public static class WinFg {
         if ($procId -le 4) { exit 0 }
         $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
         if (-not $proc) { exit 0 }
-        $protected = @('explorer','dwm','csrss','winlogon','wininit','services','lsass','smss','glazewm','glazewm-watcher','omarchy-shell','AltSnap')
+        $protected = @('explorer','dwm','csrss','winlogon','wininit','services','lsass','smss','glazewm','glazewm-watcher','omarchy-shell','AltSnap','TPFanControl','control','expose','focus-lock')
         if ($protected -contains $proc.ProcessName) { exit 0 }
         Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
     }

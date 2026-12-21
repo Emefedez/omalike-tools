@@ -43,7 +43,7 @@ function Get-OpenWindows {
     Get-Process | Where-Object {
         $_.MainWindowHandle -ne [IntPtr]::Zero -and
         $_.MainWindowTitle -and
-        $_.ProcessName -notin @('zebar', 'glazewm', 'TextInputHost') -and
+        $_.ProcessName -notin @('zebar', 'topbar', 'omarchy-shell', 'control', 'expose', 'focus-lock', 'glazewm', 'TextInputHost') -and
         $_.Id -ne $PID
     } | Sort-Object ProcessName, MainWindowTitle
 }
@@ -120,7 +120,7 @@ function Close-Selected {
     if ($List.SelectedIndex -lt 0 -or $List.SelectedIndex -ge $Filtered.Count) { return }
     $w = $Filtered[$List.SelectedIndex]
     [void][ExposeWin32]::PostMessage($w.MainWindowHandle, [ExposeWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    $AllWins = @($AllWins | Where-Object { $_.Id -ne $w.Id })
+    $script:AllWins = @($script:AllWins | Where-Object { $_.Id -ne $w.Id })
     Update-List $Search.Text
 }
 

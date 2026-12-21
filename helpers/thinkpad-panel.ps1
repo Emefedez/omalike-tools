@@ -32,7 +32,7 @@ $Form.TopMost = $true
 
 $batInfo = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 $batText = if ($batInfo) {
-    $state = if ($batInfo.BatteryStatus -eq 2) { 'Charging' } else { 'Discharging' }
+    $state = if ($batInfo.BatteryStatus -in 6, 7, 8, 9) { 'Charging' } elseif ($batInfo.BatteryStatus -eq 2) { 'AC' } else { 'Discharging' }
     "Battery: $($batInfo.EstimatedChargeRemaining)% ($state)"
 } else { 'Battery: AC / Unknown' }
 
@@ -72,6 +72,7 @@ function Add-Btn {
 
 Add-Btn 'Open TPFanControl (fan curve & EC temps)' 92 {
     $candidates = @(
+        'D:\Apps\TPFanCtrl2\TPFanControl.exe',
         (Join-Path $env:USERPROFILE '.local\bin\TPFanControl.exe'),
         'C:\Program Files (x86)\TPFanControl\TPFanControl.exe',
         'C:\Program Files\TPFanCtrl2\TPFanControl.exe',

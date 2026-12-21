@@ -49,7 +49,7 @@ function Get-VisibleWindows {
     Get-Process | Where-Object {
         $_.MainWindowHandle -ne [IntPtr]::Zero -and
         $_.MainWindowTitle -and
-        $_.ProcessName -notin @('zebar', 'glazewm', 'ApplicationFrameHost', 'TextInputHost')
+        $_.ProcessName -notin @('zebar', 'topbar', 'omarchy-shell', 'control', 'expose', 'focus-lock', 'glazewm', 'ApplicationFrameHost', 'TextInputHost')
     } | Sort-Object MainWindowTitle
 }
 
