@@ -1,0 +1,5185 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <powrprof.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+// Unified native Win32 GlazeWM desktop shell (TopBar + T480s Control + Expose)
+// Replaces 3 duplicate .NET CLR processes (topbar.exe + control.exe + expose.exe)
+// with a single native binary (~2-3 MB Private RAM, 0 process forks/sec, <1ms IPC).
+//
+// Compile with Zig (Clang):
+//   zig cc -O2 -mwindows omarchy-shell.c -o omarchy-shell.exe \
+//     -luser32 -lgdi32 -lws2_32 -lshell32 -lpowrprof -ladvapi32 -lole32 -lkernel32
+
+// ---------------- Constants & Messages ----------------
+#define WM_APP_BAR_CB          (WM_APP + 42)
+#define WM_APP_TRAY            (WM_APP + 43)
+#define WM_APP_WS_UPDATED      (WM_APP + 44)
+#define WM_APP_WINDOWS_UPDATED (WM_APP + 45)
+#define WM_APP_TOGGLE_CTRL     (WM_APP + 46)
+#define WM_APP_TOGGLE_EXPOSE   (WM_APP + 47)
+#define WM_APP_QUIT            (WM_APP + 48)
+#define WM_APP_TOGGLE_TERM     (WM_APP + 49)
+#define WM_APP_OPEN_CTRL_PAGE  (WM_APP + 50)
+
+#define TIMER_STATS            1
+#define TIMER_HOTBAR           2
+#define TIMER_START_WATCH      3
+#define TIMER_PROCMON          4
+
+#define ID_TRAY_OPEN           1001
+#define ID_TRAY_QUIT           1002
+#define ID_EXPOSE_FILTER       2001
+#define ID_EXPOSE_LIST         2002
+
+// Tokyo Night Palette
+#define COL_BG      RGB(26, 27, 38)
+#define COL_CARD    RGB(36, 40, 59)
+#define COL_HOVER   RGB(52, 59, 88)
+#define COL_SEL     RGB(65, 72, 104)
+#define COL_BORDER  RGB(65, 72, 104)
+#define COL_FG      RGB(192, 202, 245)
+#define COL_TITLE   RGB(169, 177, 214)
+#define COL_MUTED   RGB(86, 95, 137)
+#define COL_MUTED2  RGB(115, 125, 165)
+#define COL_ACCENT  RGB(122, 162, 247)
+#define COL_CYAN    RGB(125, 207, 255)
+#define COL_CRIT    RGB(247, 118, 142)
+
+// Power scheme GUIDs
+static const GUID GUID_HIGH_PERF = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
+static const GUID GUID_BALANCED  = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+static const GUID GUID_SAVER     = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+
+// Named sync objects (backwards compatible with existing scripts)
+#define MUTEX_NAME         L"Global\\OmarchyShellDaemon"
+#define EV_CTRL_TOGGLE     L"Global\\OmarchyControlToggle"
+#define EV_EXPOSE_TOGGLE   L"Global\\OmarchyExposeToggle"
+#define EV_CTRL_STOP       L"Global\\OmarchyControlStop"
+#define EV_TERM_TOGGLE     L"Global\\OmarchyTermToggle"
+
+// ---------------- Globals ----------------
+static HINSTANCE g_hInst = NULL;
+static double g_dpiScale = 1.0;
+static wchar_t g_configDir[MAX_PATH];
+
+static HWND g_hwndBar = NULL;
+static HWND g_hwndCtrl = NULL;
+static HWND g_hwndExpose = NULL;
+static HWND g_hwndTerm = NULL;
+static HWND g_hwndProcMon = NULL;
+static HWND g_hwndExpFilter = NULL;
+static HWND g_hwndExpList = NULL;
+static UINT g_msgTaskbarCreated = 0;
+
+static WNDPROC g_origFilterProc = NULL;
+static WNDPROC g_origListProc = NULL;
+
+static HFONT g_fontBar = NULL;
+static HFONT g_fontIcon = NULL;
+static HFONT g_fontHead = NULL;
+static HFONT g_fontRow = NULL;
+static HFONT g_fontRowBold = NULL;
+static HFONT g_fontSub = NULL;
+static HFONT g_fontFilter = NULL;
+
+static HBRUSH g_brBg = NULL;
+static HBRUSH g_brCard = NULL;
+static HBRUSH g_brHover = NULL;
+static HBRUSH g_brSel = NULL;
+static HPEN g_penBorder = NULL;
+static HPEN g_penAccent = NULL;
+
+static volatile LONG g_running = 1;
+static HANDLE g_evCtrlToggle = NULL;
+static HANDLE g_evExposeToggle = NULL;
+static HANDLE g_evTermToggle = NULL;
+static HANDLE g_evStop = NULL;
+static HANDLE g_evCtrlPage[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+static const wchar_t* g_evCtrlPageNames[7] = {
+    L"Global\\OmarchyControlPage0",
+    L"Global\\OmarchyControlPage1",
+    L"Global\\OmarchyControlPage2",
+    L"Global\\OmarchyControlPage3",
+    L"Global\\OmarchyControlPage4",
+    L"Global\\OmarchyControlPage5",
+    L"Global\\OmarchyControlPage6"
+};
+static HANDLE g_wsThread = NULL;
+static HANDLE g_evThread = NULL;
+static HANDLE g_extThread = NULL;
+static HANDLE g_evExtRefresh = NULL;
+
+static int Px(double v) {
+    int r = (int)(v * g_dpiScale + (v >= 0 ? 0.5 : -0.5));
+    return r;
+}
+
+static void TrimWorkingSet(void) {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+// ---------------- Data Structures ----------------
+#define MAX_WS 24
+#define MAX_WINS 128
+#define MAX_WS_WINS 48
+
+typedef struct {
+    wchar_t name[32];
+    int hasFocus;
+    int isDisplayed;
+    int isScratch;
+    RECT hitRect;
+} WorkspaceInfo;
+
+typedef struct {
+    char id[64];
+    HWND hwnd;
+    DWORD pid;
+    wchar_t procName[64];
+    wchar_t title[256];
+    wchar_t wsName[32];
+    int hasFocus;
+    int isMinimized;
+    HICON hIcon;
+    RECT hitRect;
+} WinItem;
+
+typedef struct {
+    wchar_t name[32];
+    int hasFocus;
+    int isDisplayed;
+    int winCount;
+    WinItem wins[MAX_WS_WINS];
+    RECT cardRect;
+} WorkspaceGroup;
+
+typedef struct {
+    wchar_t procName[64];
+    HICON hIcon;
+} IconCacheEntry;
+
+// TopBar extensions
+#define MAX_EXT 12
+typedef struct {
+    char name[48];
+    wchar_t label[32];
+    wchar_t display[32];
+    DWORD intervalMs;
+    DWORD lastPoll;
+    char statusCmd[512];
+    char clickCmd[512];
+    char onMatch[64];
+    int showOutput;
+    COLORREF colorOn;
+    COLORREF colorOff;
+    int isOn;
+    int hasResult;
+    RECT hitRect;
+} BarExt;
+
+static CRITICAL_SECTION g_extLock;
+static BarExt g_exts[MAX_EXT];
+static int g_extCount = 0;
+
+// TopBar state
+static CRITICAL_SECTION g_stateLock;
+static WorkspaceInfo g_ws[MAX_WS];
+static int g_wsCount = 0;
+static wchar_t g_focusedTitle[128];
+static int g_focusLocked = 0;
+static int g_appBarReg = 0;
+static int g_barHeight = 24;
+
+static RECT g_rcMenu, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat;
+static char g_hoverId[48] = "";
+
+// On-demand Process Monitor popup (0 background work when closed!)
+#define PM_MAX_ROWS 10
+typedef struct {
+    DWORD pid;
+    wchar_t name[64];
+    double value; // MB for RAM mode, % for CPU mode
+    int isProtected;
+    RECT killRect;
+} PmRow;
+
+typedef struct {
+    DWORD pid;
+    ULONGLONG cpuTime;
+} PmCpuPrev;
+
+static int g_pmVisible = 0;
+static int g_pmMode = 0; // 0 = CPU, 1 = RAM
+static int g_pmRowCount = 0;
+static int g_pmHoverRow = -1;
+static int g_pmHoverKill = -1;
+static int g_pmHasDelta = 0;
+static ULONGLONG g_pmPrevSysTotal = 0;
+static PmRow* g_pmRows = NULL;
+static PmCpuPrev* g_pmPrev = NULL;
+static int g_pmPrevCount = 0;
+static RECT g_pmRcTabCpu, g_pmRcTabMem;
+
+// System stats
+static int g_cpuPct = 0;
+static double g_memUsedG = 0.0, g_memTotalG = 0.0;
+static int g_batPct = 100, g_batCharging = 1;
+static wchar_t g_clockText[64];
+static ULARGE_INTEGER g_prevIdle, g_prevKernel, g_prevUser;
+static int g_hasPrevCpu = 0;
+
+// WebSocket state
+static CRITICAL_SECTION g_wsSockLock;
+static SOCKET g_wsSock = INVALID_SOCKET;
+static volatile LONG g_wsConnected = 0;
+static int g_sentInitialRedraw = 0;
+
+// Expose state
+static CRITICAL_SECTION g_expLock;
+static WinItem g_wsWins[MAX_WINS];
+static int g_wsWinCount = 0;
+static volatile LONG g_wsWinsFresh = 0;
+
+static WorkspaceGroup g_wsGroups[MAX_WS];
+static int g_wsGroupCount = 0;
+static WorkspaceGroup g_filtGroups[MAX_WS];
+static int g_filtGroupCount = 0;
+
+static WinItem g_allWins[MAX_WINS];
+static int g_allWinCount = 0;
+typedef struct {
+    int rowType;    // 0 = single window, 1 = group header, 2 = indented child window
+    int groupCount; // number of windows in group (for rowType == 1)
+    int isExpanded; // whether group is expanded (for rowType == 1)
+} CompactRowMeta;
+
+static WinItem g_filtWins[MAX_WINS];
+static CompactRowMeta g_filtMeta[MAX_WINS];
+static int g_filtWinCount = 0;
+static wchar_t g_expExpandedProcs[16][64];
+static int g_expExpandedCount = 0;
+static int g_expDragActive = 0;
+static int g_expDragStartIdx = -1;
+static IconCacheEntry g_iconCache[128];
+static int g_iconCacheCount = 0;
+static int g_expAutoShown = 0;
+static int g_expVisible = 0;
+static int g_expMode = 0; // 0 = compact right-side panel (Start Menu), 1 = full-screen multi-workspace Expose
+static int g_expCompactAll = 0;   // 0 = per-desktop (default), 1 = all desktops (persisted in HKCU\Software\OmarchyShell)
+static int g_expCompactGroup = 1; // 1 = grouped by app (default), 0 = flat list (persisted in HKCU\Software\OmarchyShell)
+static int g_toolTermSwitcher = 1;
+static int g_toolStartExpose = 1;
+static int g_toolHotbar = 1;
+static int g_toolAutoPower = 1;
+static int g_toolExtensions = 1;
+static RECT g_rcCompactAllChk;
+static RECT g_rcCompactGroupChk;
+static int g_expSel = 0;
+static int g_expSelWs = 0;
+static int g_expSelWin = 0;
+static int g_expScrollX = 0;
+static int g_expMaxScrollX = 0;
+
+// Control popup state (G-Helper style 2-level group tabs + numbered items)
+#define CTRL_TAB_COUNT 6
+#define CTRL_MAX_ITEMS 10
+static HICON g_trayIcon = NULL;
+static int g_trayAdded = 0;
+static int g_ctrlVisible = 0;
+static int g_ctrlTab = 0;        // 0=Power, 1=Fans, 2=Display, 3=Apps, 4=System, 5=Tools
+static int g_ctrlMode = 0;       // 0=group-pick (1-6 switches tab), 1=item-pick (1-9 runs item)
+static int g_ctrlSel = 0;        // selected item index within active tab
+static int g_ctrlHoverTab = -1;
+static int g_ctrlHoverItem = -1;
+static int g_ctrlPowerScheme = -1; // 0=Saver, 1=Balanced, 2=High Perf, -1=Other
+static int g_ctrlOnAc = 1;
+static int g_ctrlBatPct = 100;
+static int g_ctrlBatCharging = 0;
+static int g_ctrlFanMode = -1;   // 0=BIOS, 1=Smart, 2=Quiet, 3=Cool, 4=Manual, 5=Max, -1=Unknown
+static RECT g_ctrlTabRects[CTRL_TAB_COUNT];
+static RECT g_ctrlItemRects[CTRL_MAX_ITEMS];
+static DWORD g_dwellStart = 0;
+static DWORD g_lastHotbar = 0;
+static DWORD g_lastPowerCheck = 0;
+static BYTE g_lastAcLine = 255;
+
+// Terminal switcher state
+static int g_termVisible = 0;
+static int g_termSel = 0;
+
+// Forward declarations
+static void ToggleControl(void);
+static void ShowControl(void);
+static void HideControl(void);
+static void ResizeControlForPage(void);
+static void ToggleExpose(void);
+static void ShowExpose(int autoFromStart);
+static void HideExpose(void);
+static void ToggleTermSwitcher(void);
+static void ShowTermSwitcher(void);
+static void HideTermSwitcher(void);
+static void ToggleProcMon(int mode);
+static void ShowProcMon(int mode);
+static void HideProcMon(void);
+static void LaunchTermProfile(const wchar_t* profile);
+static void AddTrayIcon(HWND owner);
+static void SetAppBarPos(HWND hwnd);
+static int WsSendText(const char* text);
+static void QuitAll(void);
+
+// ---------------- Utility Helpers ----------------
+static void Utf8ToWide(const char* src, int srcLen, wchar_t* dst, int dstCap) {
+    if (!dst || dstCap <= 0) return;
+    dst[0] = L'\0';
+    if (!src || srcLen == 0) return;
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, srcLen, dst, dstCap - 1);
+    if (n > 0) dst[n] = L'\0';
+    else dst[0] = L'\0';
+}
+
+static void LaunchHidden(const wchar_t* file, const wchar_t* args) {
+    wchar_t cmd[2048];
+    if (args && args[0])
+        wsprintfW(cmd, L"\"%s\" %s", file, args);
+    else
+        wsprintfW(cmd, L"\"%s\"", file);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static void ShellOpen(const wchar_t* target, const wchar_t* verb, const wchar_t* args) {
+    ShellExecuteW(NULL, verb, target, args, NULL, SW_SHOWNORMAL);
+}
+
+static void ToggleActiveWindowTransparency(int targetPct) {
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (hwnd == g_hwndBar || hwnd == g_hwndCtrl || hwnd == g_hwndExpose || hwnd == g_hwndTerm) return;
+    if (targetPct < 40 || targetPct > 100) targetPct = 92;
+    BYTE targetAlpha = (BYTE)((255 * targetPct + 50) / 100);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_LAYERED) {
+        COLORREF key = 0;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) && alpha < 250) {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            return;
+        }
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    }
+    SetLayeredWindowAttributes(hwnd, 0, targetAlpha, LWA_ALPHA);
+}
+
+static void ToggleTaskbarVisibility(void) {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    HWND secTray = FindWindowW(L"Shell_SecondaryTrayWnd", NULL);
+    int vis = (tray && IsWindowVisible(tray)) ? 1 : 0;
+    int cmd = vis ? SW_HIDE : SW_SHOW;
+    if (tray) ShowWindow(tray, cmd);
+    if (secTray) ShowWindow(secTray, cmd);
+}
+
+static void RunPsHidden(const wchar_t* scriptName, const wchar_t* extraArgs) {
+    wchar_t path[MAX_PATH];
+    wsprintfW(path, L"%s\\%s", g_configDir, scriptName);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t args[1024];
+    if (extraArgs && extraArgs[0])
+        wsprintfW(args, L"-NoProfile -ExecutionPolicy Bypass -File \"%s\" %s", path, extraArgs);
+    else
+        wsprintfW(args, L"-NoProfile -ExecutionPolicy Bypass -File \"%s\"", path);
+    LaunchHidden(L"powershell.exe", args);
+}
+
+static void RunPsConsole(const wchar_t* scriptName) {
+    wchar_t path[MAX_PATH];
+    wsprintfW(path, L"%s\\%s", g_configDir, scriptName);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t args[1024];
+    wsprintfW(args, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\"", path);
+    ShellOpen(L"wt.exe", NULL, args);
+}
+
+static void SetPowerScheme(const GUID* scheme) {
+    PowerSetActiveScheme(NULL, scheme);
+}
+
+static void AdjustBrightness(int delta) {
+    wchar_t args[256];
+    wsprintfW(args,
+        L"-NoProfile -Command \"$m=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness;"
+        L"if($m){$n=[math]::Min(100,[math]::Max(5,$m.CurrentBrightness+(%d)));"
+        L"Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods|"
+        L"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1;Brightness=[byte]$n}|Out-Null}\"",
+        delta);
+    LaunchHidden(L"powershell.exe", args);
+}
+
+static int FindTPFanControl(wchar_t* outPath, int cap) {
+    wchar_t user[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", user, MAX_PATH);
+    const wchar_t* cands[5];
+    wchar_t p0[MAX_PATH];
+    cands[0] = L"D:\\Apps\\TPFanCtrl2\\TPFanControl.exe";
+    if (n > 0 && n < MAX_PATH) {
+        wsprintfW(p0, L"%s\\.local\\bin\\TPFanControl.exe", user);
+        cands[1] = p0;
+    } else {
+        cands[1] = NULL;
+    }
+    cands[2] = L"C:\\Program Files (x86)\\TPFanControl\\TPFanControl.exe";
+    cands[3] = L"C:\\Program Files\\TPFanCtrl2\\TPFanControl.exe";
+    cands[4] = L"C:\\Tools\\TPFanCtrl2\\TPFanControl.exe";
+    for (int i = 0; i < 5; i++) {
+        if (cands[i] && GetFileAttributesW(cands[i]) != INVALID_FILE_ATTRIBUTES) {
+            lstrcpynW(outPath, cands[i], cap);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static HWND FindTPFanWindow(void) {
+    HWND h = FindWindowW(NULL, L"TPFanControl");
+    if (h) return h;
+    h = FindWindowW(NULL, L"TPFanCtrl2");
+    if (h) return h;
+    return FindWindowW(L"#32770", L"TPFanControl");
+}
+
+static void WriteTPFanIni(int activeVal, int manSpeed) {
+    wchar_t exe[MAX_PATH];
+    if (!FindTPFanControl(exe, MAX_PATH)) return;
+    wchar_t ini[MAX_PATH];
+    lstrcpynW(ini, exe, MAX_PATH);
+    wchar_t* sl = wcsrchr(ini, L'\\');
+    if (sl) lstrcpynW(sl + 1, L"TPFanControl.ini", MAX_PATH - (int)(sl + 1 - ini));
+    if (GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return;
+
+    HANDLE hf = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(hf, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > 262144) { CloseHandle(hf); return; }
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { CloseHandle(hf); return; }
+    DWORD rd = 0;
+    ReadFile(hf, buf, sz, &rd, NULL);
+    CloseHandle(hf);
+    buf[rd] = '\0';
+
+    char* out = (char*)malloc(rd + 256);
+    if (!out) { free(buf); return; }
+    size_t oi = 0;
+    char* line = buf;
+    while (*line) {
+        char* nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        while (len > 0 && line[len - 1] == '\r') len--;
+        if (strncmp(line, "Active=", 7) == 0) {
+            oi += (size_t)snprintf(out + oi, 64, "Active=%d\r\n", activeVal);
+        } else if (manSpeed >= 0 && strncmp(line, "ManFanSpeed=", 12) == 0) {
+            oi += (size_t)snprintf(out + oi, 64, "ManFanSpeed=%d\r\n", manSpeed);
+        } else {
+            memcpy(out + oi, line, len);
+            oi += len;
+            out[oi++] = '\r';
+            out[oi++] = '\n';
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(buf);
+
+    hf = CreateFileW(ini, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, out, (DWORD)oi, &wr, NULL);
+        CloseHandle(hf);
+    }
+    free(out);
+}
+
+static int g_fanLevel = 4; // 0..7 manual level displayed in Fans submenu
+
+static void SetFanLevel(int level) {
+    if (level < 0) level = 0;
+    if (level > 7) level = 7;
+    g_fanLevel = level;
+    g_ctrlFanMode = (level >= 7) ? 5 : 4;
+    WriteTPFanIni(3, level); // Active=3 Manual
+    HWND h = FindTPFanWindow();
+    if (h) {
+        wchar_t s[8];
+        wsprintfW(s, L"%d", level);
+        PostMessageW(h, WM_COMMAND, 5005, 0); // Manual mode
+        HWND hRadio = GetDlgItem(h, 8302);
+        if (hRadio) {
+            SendMessageW(hRadio, BM_SETCHECK, BST_CHECKED, 0);
+            PostMessageW(h, WM_COMMAND, 8302, (LPARAM)hRadio);
+        }
+        HWND hEdit = GetDlgItem(h, 8310);
+        if (hEdit) {
+            SetWindowTextW(hEdit, s);
+            PostMessageW(h, WM_COMMAND, 8310, (LPARAM)hEdit);
+        }
+    }
+}
+
+static void SetFanMode(const char* mode) {
+    HWND h = FindTPFanWindow();
+    if (strcmp(mode, "bios") == 0) {
+        g_ctrlFanMode = 0;
+        WriteTPFanIni(0, -1);
+        if (h) PostMessageW(h, WM_COMMAND, 5001, 0);
+    } else if (strcmp(mode, "auto") == 0 || strcmp(mode, "smart") == 0) {
+        g_ctrlFanMode = 1;
+        WriteTPFanIni(2, -1);
+        if (h) PostMessageW(h, WM_COMMAND, 5002, 0);
+    } else if (strcmp(mode, "smart1") == 0 || strcmp(mode, "quiet") == 0) {
+        g_ctrlFanMode = 2;
+        WriteTPFanIni(2, 1);
+        if (h) PostMessageW(h, WM_COMMAND, 5003, 0);
+    } else if (strcmp(mode, "cool") == 0) {
+        g_ctrlFanMode = 3;
+        WriteTPFanIni(2, 4);
+        if (h) PostMessageW(h, WM_COMMAND, 5004, 0);
+    } else if (strcmp(mode, "max") == 0) {
+        SetFanLevel(7);
+    }
+}
+
+static void OpenThrottleStop(void) {
+    wchar_t pathEnv[4096];
+    DWORD n = GetEnvironmentVariableW(L"PATH", pathEnv, 4096);
+    if (n > 0 && n < 4096) {
+        wchar_t* ctx = NULL;
+        wchar_t* tok = wcstok_s(pathEnv, L";", &ctx);
+        while (tok) {
+            wchar_t cand[MAX_PATH];
+            wsprintfW(cand, L"%s\\ThrottleStop.exe", tok);
+            if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) {
+                ShellOpen(cand, L"runas", NULL);
+                return;
+            }
+            tok = wcstok_s(NULL, L";", &ctx);
+        }
+    }
+    RunPsConsole(L"wpkg.ps1");
+}
+
+static void SetVantageServices(const wchar_t* startupType, int startNow) {
+    wchar_t args[512];
+    if (startNow)
+        wsprintfW(args, L"-NoProfile -Command \"foreach($n in 'LenovoVantageService','ImControllerService'){if(Get-Service -Name $n -ErrorAction SilentlyContinue){Set-Service -Name $n -StartupType %s -ErrorAction SilentlyContinue;Start-Service -Name $n -ErrorAction SilentlyContinue}}\"", startupType);
+    else
+        wsprintfW(args, L"-NoProfile -Command \"foreach($n in 'LenovoVantageService','ImControllerService'){if(Get-Service -Name $n -ErrorAction SilentlyContinue){Stop-Service -Name $n -Force -ErrorAction SilentlyContinue;Set-Service -Name $n -StartupType %s -ErrorAction SilentlyContinue}}\"", startupType);
+    ShellOpen(L"powershell.exe", L"runas", args);
+}
+
+// ---------------- Minimal JSON Helpers ----------------
+static const char* JsonUnescapeToUtf8(const char* p, char* out, int cap) {
+    int j = 0;
+    while (*p && *p != '"' && j < cap - 4) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+                case '"':  out[j++] = '"';  p++; break;
+                case '\\': out[j++] = '\\'; p++; break;
+                case '/':  out[j++] = '/';  p++; break;
+                case 'b':  out[j++] = '\b'; p++; break;
+                case 'f':  out[j++] = '\f'; p++; break;
+                case 'n':  out[j++] = '\n'; p++; break;
+                case 'r':  out[j++] = '\r'; p++; break;
+                case 't':  out[j++] = '\t'; p++; break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    if (sscanf(p + 1, "%4x", &cp) == 1) {
+                        p += 5;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                            unsigned int lo = 0;
+                            if (sscanf(p + 2, "%4x", &lo) == 1 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                p += 6;
+                            }
+                        }
+                        if (cp < 0x80) {
+                            out[j++] = (char)cp;
+                        } else if (cp < 0x800 && j + 2 < cap) {
+                            out[j++] = (char)(0xC0 | (cp >> 6));
+                            out[j++] = (char)(0x80 | (cp & 0x3F));
+                        } else if (cp < 0x10000 && j + 3 < cap) {
+                            out[j++] = (char)(0xE0 | (cp >> 12));
+                            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out[j++] = (char)(0x80 | (cp & 0x3F));
+                        } else if (j + 4 < cap) {
+                            out[j++] = (char)(0xF0 | (cp >> 18));
+                            out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out[j++] = (char)(0x80 | (cp & 0x3F));
+                        }
+                    } else {
+                        out[j++] = *p++;
+                    }
+                    break;
+                }
+                default: out[j++] = *p++; break;
+            }
+        } else {
+            out[j++] = *p++;
+        }
+    }
+    out[j] = '\0';
+    return p;
+}
+
+static int JsonGetStr(const char* obj, const char* limit, const char* key, char* out, int cap) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char* f = strstr(obj, pat);
+    if (!f || (limit && f >= limit)) return 0;
+    f += strlen(pat);
+    JsonUnescapeToUtf8(f, out, cap);
+    return 1;
+}
+
+static int JsonGetBool(const char* obj, const char* limit, const char* key, int* outVal) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char* f = strstr(obj, pat);
+    if (!f || (limit && f >= limit)) return 0;
+    f += strlen(pat);
+    if (strncmp(f, "true", 4) == 0) { *outVal = 1; return 1; }
+    if (strncmp(f, "false", 5) == 0) { *outVal = 0; return 1; }
+    return 0;
+}
+
+static int JsonGetUInt64(const char* obj, const char* limit, const char* key, unsigned long long* outVal) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char* f = strstr(obj, pat);
+    if (!f || (limit && f >= limit)) return 0;
+    f += strlen(pat);
+    *outVal = _strtoui64(f, NULL, 10);
+    return 1;
+}
+
+// Skip whitespace in JSON
+static const char* JsonSkipWs(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+// Given p pointing at '{', return pointer just past matching '}' (or NULL)
+static const char* JsonSkipObject(const char* p) {
+    if (!p || *p != '{') return NULL;
+    int depth = 0;
+    int inStr = 0;
+    while (*p) {
+        char c = *p;
+        if (inStr) {
+            if (c == '\\' && p[1]) { p += 2; continue; }
+            if (c == '"') inStr = 0;
+        } else {
+            if (c == '"') inStr = 1;
+            else if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+// Given p pointing at '[', return pointer just past matching ']' (or NULL)
+static const char* JsonSkipArray(const char* p) {
+    if (!p || *p != '[') return NULL;
+    int depth = 0;
+    int inStr = 0;
+    while (*p) {
+        char c = *p;
+        if (inStr) {
+            if (c == '\\' && p[1]) { p += 2; continue; }
+            if (c == '"') inStr = 0;
+        } else {
+            if (c == '"') inStr = 1;
+            else if (c == '[') depth++;
+            else if (c == ']') {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+// Skip any single JSON value
+static const char* JsonSkipValue(const char* p) {
+    p = JsonSkipWs(p);
+    if (*p == '{') return JsonSkipObject(p);
+    if (*p == '[') return JsonSkipArray(p);
+    if (*p == '"') {
+        p++;
+        while (*p) {
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            if (*p == '"') return p + 1;
+            p++;
+        }
+        return NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\r' && *p != '\n' && *p != '\t') p++;
+    return p;
+}
+
+// Read a top-level string field inside object [objStart..objEnd) (does NOT descend into nested objects/arrays)
+static int JsonObjGetStr(const char* objStart, const char* objEnd, const char* key, char* out, int cap) {
+    size_t klen = strlen(key);
+    const char* p = JsonSkipWs(objStart);
+    if (p >= objEnd || *p != '{') return 0;
+    p++;
+    while (p < objEnd) {
+        p = JsonSkipWs(p);
+        if (p >= objEnd || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') break;
+        char kbuf[80];
+        const char* afterKey = JsonUnescapeToUtf8(p + 1, kbuf, sizeof(kbuf));
+        if (*afterKey == '"') afterKey++;
+        afterKey = JsonSkipWs(afterKey);
+        if (afterKey >= objEnd || *afterKey != ':') break;
+        const char* val = JsonSkipWs(afterKey + 1);
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) {
+            if (*val == '"') {
+                JsonUnescapeToUtf8(val + 1, out, cap);
+                return 1;
+            }
+            out[0] = '\0';
+            return 0;
+        }
+        p = JsonSkipValue(val);
+        if (!p) break;
+    }
+    return 0;
+}
+
+static int JsonObjGetBool(const char* objStart, const char* objEnd, const char* key, int* outVal) {
+    size_t klen = strlen(key);
+    const char* p = JsonSkipWs(objStart);
+    if (p >= objEnd || *p != '{') return 0;
+    p++;
+    while (p < objEnd) {
+        p = JsonSkipWs(p);
+        if (p >= objEnd || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') break;
+        char kbuf[80];
+        const char* afterKey = JsonUnescapeToUtf8(p + 1, kbuf, sizeof(kbuf));
+        if (*afterKey == '"') afterKey++;
+        afterKey = JsonSkipWs(afterKey);
+        if (afterKey >= objEnd || *afterKey != ':') break;
+        const char* val = JsonSkipWs(afterKey + 1);
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) {
+            if (strncmp(val, "true", 4) == 0) { *outVal = 1; return 1; }
+            if (strncmp(val, "false", 5) == 0) { *outVal = 0; return 1; }
+            return 0;
+        }
+        p = JsonSkipValue(val);
+        if (!p) break;
+    }
+    return 0;
+}
+
+static int JsonObjGetUInt64(const char* objStart, const char* objEnd, const char* key, unsigned long long* outVal) {
+    size_t klen = strlen(key);
+    const char* p = JsonSkipWs(objStart);
+    if (p >= objEnd || *p != '{') return 0;
+    p++;
+    while (p < objEnd) {
+        p = JsonSkipWs(p);
+        if (p >= objEnd || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') break;
+        char kbuf[80];
+        const char* afterKey = JsonUnescapeToUtf8(p + 1, kbuf, sizeof(kbuf));
+        if (*afterKey == '"') afterKey++;
+        afterKey = JsonSkipWs(afterKey);
+        if (afterKey >= objEnd || *afterKey != ':') break;
+        const char* val = JsonSkipWs(afterKey + 1);
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) {
+            *outVal = _strtoui64(val, NULL, 10);
+            return 1;
+        }
+        p = JsonSkipValue(val);
+        if (!p) break;
+    }
+    return 0;
+}
+
+// Find a top-level value pointer for a key inside [objStart..objEnd)
+static const char* JsonObjFindVal(const char* objStart, const char* objEnd, const char* key) {
+    size_t klen = strlen(key);
+    const char* p = JsonSkipWs(objStart);
+    if (p >= objEnd || *p != '{') return NULL;
+    p++;
+    while (p < objEnd) {
+        p = JsonSkipWs(p);
+        if (p >= objEnd || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') break;
+        char kbuf[80];
+        const char* afterKey = JsonUnescapeToUtf8(p + 1, kbuf, sizeof(kbuf));
+        if (*afterKey == '"') afterKey++;
+        afterKey = JsonSkipWs(afterKey);
+        if (afterKey >= objEnd || *afterKey != ':') break;
+        const char* val = JsonSkipWs(afterKey + 1);
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) {
+            return val;
+        }
+        p = JsonSkipValue(val);
+        if (!p) break;
+    }
+    return NULL;
+}
+
+static int IsIgnoredProcUtf8(const char* procUtf8) {
+    return (_stricmp(procUtf8, "zebar") == 0 ||
+            _stricmp(procUtf8, "glazewm") == 0 ||
+            _stricmp(procUtf8, "TextInputHost") == 0 ||
+            _stricmp(procUtf8, "omarchy-shell") == 0 ||
+            _stricmp(procUtf8, "topbar") == 0 ||
+            _stricmp(procUtf8, "control") == 0 ||
+            _stricmp(procUtf8, "expose") == 0);
+}
+
+// Recursively collect all window nodes inside a container's "children" array
+static void CollectWindowsFromChildren(const char* arrStart, const char* arrEnd, const wchar_t* wsName, WorkspaceGroup* grp, wchar_t* focusedTitle, int* foundFocus) {
+    const char* p = JsonSkipWs(arrStart);
+    if (p >= arrEnd || *p != '[') return;
+    p++;
+    while (p < arrEnd) {
+        p = JsonSkipWs(p);
+        if (p >= arrEnd || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') { p = JsonSkipValue(p); if (!p) break; continue; }
+        const char* objEnd = JsonSkipObject(p);
+        if (!objEnd) break;
+
+        char typeBuf[32] = "";
+        JsonObjGetStr(p, objEnd, "type", typeBuf, sizeof(typeBuf));
+        if (strcmp(typeBuf, "window") == 0) {
+            char id[64] = "", titleUtf8[512] = "", procUtf8[128] = "";
+            unsigned long long handleVal = 0;
+            int hasFocus = 0;
+            int isMin = 0;
+            JsonObjGetStr(p, objEnd, "id", id, sizeof(id));
+            JsonObjGetUInt64(p, objEnd, "handle", &handleVal);
+            JsonObjGetStr(p, objEnd, "title", titleUtf8, sizeof(titleUtf8));
+            JsonObjGetStr(p, objEnd, "processName", procUtf8, sizeof(procUtf8));
+            JsonObjGetBool(p, objEnd, "hasFocus", &hasFocus);
+
+            const char* stateVal = JsonObjFindVal(p, objEnd, "state");
+            if (stateVal && *stateVal == '{') {
+                const char* stateEnd = JsonSkipObject(stateVal);
+                if (stateEnd) {
+                    char stType[32] = "";
+                    if (JsonObjGetStr(stateVal, stateEnd, "type", stType, sizeof(stType))) {
+                        if (strcmp(stType, "minimized") == 0) isMin = 1;
+                    }
+                }
+            }
+
+            if (hasFocus && titleUtf8[0] && !(*foundFocus)) {
+                Utf8ToWide(titleUtf8, -1, focusedTitle, 128);
+                if (lstrlenW(focusedTitle) > 56) focusedTitle[56] = L'\0';
+                *foundFocus = 1;
+            }
+
+            if (titleUtf8[0] && handleVal != 0 && !IsIgnoredProcUtf8(procUtf8) && grp->winCount < MAX_WS_WINS) {
+                WinItem* it = &grp->wins[grp->winCount++];
+                ZeroMemory(it, sizeof(WinItem));
+                lstrcpynA(it->id, id, 64);
+                it->hwnd = (HWND)(ULONG_PTR)handleVal;
+                DWORD pid = 0;
+                GetWindowThreadProcessId(it->hwnd, &pid);
+                it->pid = pid;
+                Utf8ToWide(procUtf8, -1, it->procName, 64);
+                Utf8ToWide(titleUtf8, -1, it->title, 256);
+                lstrcpynW(it->wsName, wsName, 32);
+                it->hasFocus = hasFocus;
+                it->isMinimized = isMin;
+            }
+        } else {
+            // Split container or nested node: recurse into its children
+            const char* chVal = JsonObjFindVal(p, objEnd, "children");
+            if (chVal && *chVal == '[') {
+                const char* chEnd = JsonSkipArray(chVal);
+                if (chEnd) CollectWindowsFromChildren(chVal, chEnd, wsName, grp, focusedTitle, foundFocus);
+            }
+        }
+        p = objEnd;
+    }
+}
+
+static int WsNameRank(const wchar_t* name, int* numOut) {
+    if (_wcsicmp(name, L"scratch") == 0) { *numOut = 0; return 2; } // scratch last
+    int allDigits = (name[0] != L'\0');
+    for (int i = 0; name[i]; i++) {
+        if (name[i] < L'0' || name[i] > L'9') { allDigits = 0; break; }
+    }
+    if (allDigits) { *numOut = _wtoi(name); return 0; } // numeric first
+    *numOut = 0;
+    return 1; // other named workspaces middle
+}
+
+static int CmpWorkspaceInfo(const void* a, const void* b) {
+    const WorkspaceInfo* wa = (const WorkspaceInfo*)a;
+    const WorkspaceInfo* wb = (const WorkspaceInfo*)b;
+    int na = 0, nb = 0;
+    int ra = WsNameRank(wa->name, &na);
+    int rb = WsNameRank(wb->name, &nb);
+    if (ra != rb) return ra - rb;
+    if (ra == 0 && na != nb) return na - nb;
+    return _wcsicmp(wa->name, wb->name);
+}
+
+static int CmpWorkspaceGroup(const void* a, const void* b) {
+    const WorkspaceGroup* ga = (const WorkspaceGroup*)a;
+    const WorkspaceGroup* gb = (const WorkspaceGroup*)b;
+    int na = 0, nb = 0;
+    int ra = WsNameRank(ga->name, &na);
+    int rb = WsNameRank(gb->name, &nb);
+    if (ra != rb) return ra - rb;
+    if (ra == 0 && na != nb) return na - nb;
+    return _wcsicmp(ga->name, gb->name);
+}
+
+static void ParseWorkspacesJson(const char* json) {
+    WorkspaceInfo list[MAX_WS];
+    int count = 0;
+    WorkspaceGroup* groups = (WorkspaceGroup*)calloc(MAX_WS, sizeof(WorkspaceGroup));
+    int groupCount = 0;
+    WinItem* flat = (WinItem*)calloc(MAX_WINS, sizeof(WinItem));
+    int flatCount = 0;
+    if (!groups || !flat) {
+        free(groups);
+        free(flat);
+        return;
+    }
+    wchar_t titleW[128] = L"";
+    int foundFocus = 0;
+
+    // Locate data.workspaces array accurately
+    const char* dataKey = strstr(json, "\"data\":");
+    const char* rootObj = dataKey ? JsonSkipWs(dataKey + 7) : NULL;
+    const char* rootEnd = (rootObj && *rootObj == '{') ? JsonSkipObject(rootObj) : NULL;
+    const char* wsArr = (rootObj && rootEnd) ? JsonObjFindVal(rootObj, rootEnd, "workspaces") : NULL;
+    const char* wsArrEnd = (wsArr && *wsArr == '[') ? JsonSkipArray(wsArr) : NULL;
+
+    if (wsArr && wsArrEnd) {
+        const char* p = JsonSkipWs(wsArr + 1);
+        while (p < wsArrEnd && groupCount < MAX_WS) {
+            p = JsonSkipWs(p);
+            if (p >= wsArrEnd || *p == ']') break;
+            if (*p == ',') { p++; continue; }
+            if (*p != '{') { p = JsonSkipValue(p); if (!p) break; continue; }
+            const char* objEnd = JsonSkipObject(p);
+            if (!objEnd) break;
+
+            char nameUtf8[64] = "";
+            int hasFocus = 0, isDisplayed = 0;
+            if (JsonObjGetStr(p, objEnd, "name", nameUtf8, sizeof(nameUtf8))) {
+                JsonObjGetBool(p, objEnd, "hasFocus", &hasFocus);
+                JsonObjGetBool(p, objEnd, "isDisplayed", &isDisplayed);
+                int isScratch = (_stricmp(nameUtf8, "scratch") == 0);
+
+                WorkspaceGroup* grp = &groups[groupCount];
+                ZeroMemory(grp, sizeof(WorkspaceGroup));
+                Utf8ToWide(nameUtf8, -1, grp->name, 32);
+                grp->hasFocus = hasFocus;
+                grp->isDisplayed = isDisplayed;
+
+                const char* chVal = JsonObjFindVal(p, objEnd, "children");
+                if (chVal && *chVal == '[') {
+                    const char* chEnd = JsonSkipArray(chVal);
+                    if (chEnd) {
+                        CollectWindowsFromChildren(chVal, chEnd, grp->name, grp, titleW, &foundFocus);
+                    }
+                }
+
+                // Append to flat window list for compact Start-Menu panel
+                for (int i = 0; i < grp->winCount && flatCount < MAX_WINS; i++) {
+                    flat[flatCount++] = grp->wins[i];
+                }
+
+                // Keep every workspace in Expose groups (scratch only when populated or active)
+                if (!isScratch || grp->winCount > 0 || hasFocus || isDisplayed) {
+                    groupCount++;
+                }
+
+                // TopBar workspace list: keep scratch hidden when NOT active
+                if (count < MAX_WS && (!isScratch || hasFocus || isDisplayed)) {
+                    lstrcpynW(list[count].name, grp->name, 32);
+                    list[count].hasFocus = hasFocus;
+                    list[count].isDisplayed = isDisplayed;
+                    list[count].isScratch = isScratch;
+                    ZeroMemory(&list[count].hitRect, sizeof(RECT));
+                    count++;
+                }
+            }
+            p = objEnd;
+        }
+    }
+
+    // Always sort workspaces numerically (1, 2, ..., 10, named, scratch)
+    if (count > 1) qsort(list, count, sizeof(WorkspaceInfo), CmpWorkspaceInfo);
+    if (groupCount > 1) qsort(groups, groupCount, sizeof(WorkspaceGroup), CmpWorkspaceGroup);
+
+    int barChanged = 0;
+    EnterCriticalSection(&g_stateLock);
+    if (count != g_wsCount || lstrcmpW(titleW, g_focusedTitle) != 0) {
+        barChanged = 1;
+    } else {
+        for (int i = 0; i < count; i++) {
+            if (lstrcmpW(list[i].name, g_ws[i].name) != 0 ||
+                list[i].hasFocus != g_ws[i].hasFocus ||
+                list[i].isDisplayed != g_ws[i].isDisplayed) {
+                barChanged = 1;
+                break;
+            }
+        }
+    }
+    if (barChanged) {
+        g_wsCount = count;
+        for (int i = 0; i < count; i++) g_ws[i] = list[i];
+        lstrcpynW(g_focusedTitle, titleW, 128);
+    }
+    LeaveCriticalSection(&g_stateLock);
+
+    EnterCriticalSection(&g_expLock);
+    g_wsGroupCount = groupCount;
+    for (int i = 0; i < groupCount; i++) g_wsGroups[i] = groups[i];
+    g_wsWinCount = flatCount;
+    for (int i = 0; i < flatCount; i++) g_wsWins[i] = flat[i];
+    InterlockedExchange(&g_wsWinsFresh, 1);
+    LeaveCriticalSection(&g_expLock);
+
+    if (barChanged && g_hwndBar) {
+        PostMessageW(g_hwndBar, WM_APP_WS_UPDATED, 0, 0);
+    }
+    if (g_hwndExpose && g_expVisible) {
+        PostMessageW(g_hwndExpose, WM_APP_WINDOWS_UPDATED, 0, 0);
+    }
+    free(groups);
+    free(flat);
+}
+
+static void ParseBindingModesJson(const char* json) {
+    int locked = (strstr(json, "\"name\":\"focus-lock\"") != NULL) ? 1 : 0;
+    int changed = 0;
+    EnterCriticalSection(&g_stateLock);
+    if (locked != g_focusLocked) {
+        g_focusLocked = locked;
+        changed = 1;
+    }
+    LeaveCriticalSection(&g_stateLock);
+    if (changed && g_hwndBar) {
+        PostMessageW(g_hwndBar, WM_APP_WS_UPDATED, 0, 0);
+    }
+}
+
+static void ParseWindowsJson(const char* json) {
+    WinItem tmp[MAX_WINS];
+    int count = 0;
+    const char* p = json;
+    while ((p = strstr(p, "\"type\":\"window\"")) != NULL && count < MAX_WINS) {
+        const char* nextW = strstr(p + 15, "\"type\":\"window\"");
+        char id[64] = "", titleUtf8[512] = "", procUtf8[128] = "";
+        unsigned long long handleVal = 0;
+
+        JsonGetStr(p, nextW, "id", id, sizeof(id));
+        JsonGetUInt64(p, nextW, "handle", &handleVal);
+        JsonGetStr(p, nextW, "title", titleUtf8, sizeof(titleUtf8));
+        JsonGetStr(p, nextW, "processName", procUtf8, sizeof(procUtf8));
+
+        if (titleUtf8[0] && handleVal != 0) {
+            if (_stricmp(procUtf8, "zebar") != 0 &&
+                _stricmp(procUtf8, "glazewm") != 0 &&
+                _stricmp(procUtf8, "TextInputHost") != 0 &&
+                _stricmp(procUtf8, "omarchy-shell") != 0 &&
+                _stricmp(procUtf8, "topbar") != 0 &&
+                _stricmp(procUtf8, "control") != 0 &&
+                _stricmp(procUtf8, "expose") != 0) {
+                ZeroMemory(&tmp[count], sizeof(WinItem));
+                lstrcpynA(tmp[count].id, id, 64);
+                tmp[count].hwnd = (HWND)(ULONG_PTR)handleVal;
+                DWORD pid = 0;
+                GetWindowThreadProcessId(tmp[count].hwnd, &pid);
+                tmp[count].pid = pid;
+                Utf8ToWide(procUtf8, -1, tmp[count].procName, 64);
+                Utf8ToWide(titleUtf8, -1, tmp[count].title, 256);
+                count++;
+            }
+        }
+        p += 15;
+    }
+
+    EnterCriticalSection(&g_expLock);
+    g_wsWinCount = count;
+    for (int i = 0; i < count; i++) g_wsWins[i] = tmp[i];
+    InterlockedExchange(&g_wsWinsFresh, 1);
+    LeaveCriticalSection(&g_expLock);
+
+    if (g_hwndExpose) {
+        PostMessageW(g_hwndExpose, WM_APP_WINDOWS_UPDATED, 0, 0);
+    }
+}
+
+// ---------------- Persistent Winsock2 RFC 6455 WebSocket ----------------
+static int SockSendAll(SOCKET s, const char* buf, int len) {
+    int sent = 0;
+    while (sent < len) {
+        int r = send(s, buf + sent, len - sent, 0);
+        if (r <= 0) return 0;
+        sent += r;
+    }
+    return 1;
+}
+
+static int SockRecvAll(SOCKET s, char* buf, int len) {
+    int got = 0;
+    while (got < len) {
+        int r = recv(s, buf + got, len - got, 0);
+        if (r <= 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static int WsSendFrameLocked(SOCKET s, BYTE opcode, const char* payload, size_t len) {
+    unsigned char hdr[14];
+    int hlen = 0;
+    hdr[0] = (BYTE)(0x80 | opcode);
+    if (len <= 125) {
+        hdr[1] = (BYTE)(0x80 | len);
+        hlen = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 0x80 | 126;
+        hdr[2] = (BYTE)((len >> 8) & 0xFF);
+        hdr[3] = (BYTE)(len & 0xFF);
+        hlen = 4;
+    } else {
+        hdr[1] = 0x80 | 127;
+        for (int i = 0; i < 8; i++) hdr[2 + i] = (BYTE)((len >> ((7 - i) * 8)) & 0xFF);
+        hlen = 10;
+    }
+    unsigned int tick = GetTickCount();
+    unsigned char mask[4] = {
+        (BYTE)(tick & 0xFF),
+        (BYTE)((tick >> 8) ^ 0x5A),
+        (BYTE)((tick >> 16) ^ 0xA5),
+        (BYTE)((tick >> 24) ^ 0x3C)
+    };
+    memcpy(hdr + hlen, mask, 4);
+    hlen += 4;
+
+    if (!SockSendAll(s, (const char*)hdr, hlen)) return 0;
+    if (len > 0) {
+        char stackBuf[512];
+        char* tmp = (len <= sizeof(stackBuf)) ? stackBuf : (char*)malloc(len);
+        if (!tmp) return 0;
+        for (size_t i = 0; i < len; i++) tmp[i] = (char)(payload[i] ^ mask[i & 3]);
+        int ok = SockSendAll(s, tmp, (int)len);
+        if (tmp != stackBuf) free(tmp);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int WsSendText(const char* text) {
+    if (!InterlockedCompareExchange(&g_wsConnected, 0, 0)) return 0;
+    int ok = 0;
+    EnterCriticalSection(&g_wsSockLock);
+    if (g_wsSock != INVALID_SOCKET) {
+        ok = WsSendFrameLocked(g_wsSock, 0x1, text, strlen(text));
+    }
+    LeaveCriticalSection(&g_wsSockLock);
+    return ok;
+}
+
+static int WsSendPong(const char* data, size_t len) {
+    int ok = 0;
+    EnterCriticalSection(&g_wsSockLock);
+    if (g_wsSock != INVALID_SOCKET) {
+        ok = WsSendFrameLocked(g_wsSock, 0xA, data, len);
+    }
+    LeaveCriticalSection(&g_wsSockLock);
+    return ok;
+}
+
+static SOCKET WsConnectGlaze(void) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+
+    int nodelay = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+
+    struct sockaddr_in addr;
+    ZeroMemory(&addr, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(6123);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+
+    const char* req =
+        "GET / HTTP/1.1\r\n"
+        "Host: 127.0.0.1:6123\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+
+    if (!SockSendAll(s, req, (int)strlen(req))) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+
+    char resp[1024];
+    int total = 0;
+    while (total < (int)sizeof(resp) - 1) {
+        int r = recv(s, resp + total, 1, 0);
+        if (r <= 0) { closesocket(s); return INVALID_SOCKET; }
+        total += r;
+        resp[total] = '\0';
+        if (total >= 4 && strcmp(resp + total - 4, "\r\n\r\n") == 0) break;
+    }
+    if (strstr(resp, "101") == NULL) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+static void HandleWsMessage(const char* msg) {
+    if (strstr(msg, "\"clientMessage\":\"query workspaces\"") != NULL) {
+        ParseWorkspacesJson(msg);
+    } else if (strstr(msg, "\"clientMessage\":\"query binding-modes\"") != NULL) {
+        ParseBindingModesJson(msg);
+    } else if (strstr(msg, "\"clientMessage\":\"query windows\"") != NULL) {
+        ParseWindowsJson(msg);
+    } else if (strstr(msg, "\"messageType\":\"event_subscription\"") != NULL) {
+        // Instantly refresh workspaces + binding modes on any GlazeWM event (<1ms)
+        WsSendText("query workspaces");
+        WsSendText("query binding-modes");
+    }
+}
+
+static DWORD WINAPI WsThreadProc(LPVOID param) {
+    (void)param;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+
+    while (InterlockedCompareExchange(&g_running, 0, 0)) {
+        SOCKET s = WsConnectGlaze();
+        if (s == INVALID_SOCKET) {
+            Sleep(500);
+            continue;
+        }
+
+        EnterCriticalSection(&g_wsSockLock);
+        g_wsSock = s;
+        LeaveCriticalSection(&g_wsSockLock);
+        InterlockedExchange(&g_wsConnected, 1);
+
+        // Subscribe to valid GlazeWM v3 events + initial queries (always redraw on connect/reconnect for boot resilience)
+        // Note: 'title_changed' is NOT a valid GlazeWM v3 event and would cause the entire sub command to fail!
+        WsSendText("sub -e workspace_activated workspace_deactivated workspace_updated focus_changed focused_container_moved binding_modes_changed window_managed window_unmanaged");
+        WsSendText("query workspaces");
+        WsSendText("query binding-modes");
+        WsSendText("command wm-redraw");
+        g_sentInitialRedraw = 1;
+
+        // Receive loop
+        while (InterlockedCompareExchange(&g_running, 0, 0)) {
+            unsigned char hdr[2];
+            if (!SockRecvAll(s, (char*)hdr, 2)) break;
+
+            BYTE opcode = hdr[0] & 0x0F;
+            int masked = (hdr[1] & 0x80) != 0;
+            unsigned long long plen = hdr[1] & 0x7F;
+
+            if (plen == 126) {
+                unsigned char ext[2];
+                if (!SockRecvAll(s, (char*)ext, 2)) break;
+                plen = ((unsigned long long)ext[0] << 8) | ext[1];
+            } else if (plen == 127) {
+                unsigned char ext[8];
+                if (!SockRecvAll(s, (char*)ext, 8)) break;
+                plen = 0;
+                for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+            }
+
+            unsigned char mask[4] = {0};
+            if (masked) {
+                if (!SockRecvAll(s, (char*)mask, 4)) break;
+            }
+
+            if (plen > 8 * 1024 * 1024) break; // safety cap 8MB
+            char* buf = (char*)malloc((size_t)plen + 1);
+            if (!buf) break;
+            if (plen > 0) {
+                if (!SockRecvAll(s, buf, (int)plen)) { free(buf); break; }
+                if (masked) {
+                    for (unsigned long long i = 0; i < plen; i++) buf[i] ^= mask[i & 3];
+                }
+            }
+            buf[plen] = '\0';
+
+            if (opcode == 0x8) {
+                free(buf);
+                break; // close frame
+            } else if (opcode == 0x9) {
+                WsSendPong(buf, (size_t)plen);
+            } else if (opcode == 0x1 || opcode == 0x0) {
+                HandleWsMessage(buf);
+            }
+            free(buf);
+        }
+
+        InterlockedExchange(&g_wsConnected, 0);
+        EnterCriticalSection(&g_wsSockLock);
+        if (g_wsSock == s) {
+            closesocket(g_wsSock);
+            g_wsSock = INVALID_SOCKET;
+        }
+        LeaveCriticalSection(&g_wsSockLock);
+        if (InterlockedCompareExchange(&g_running, 0, 0)) Sleep(300);
+    }
+
+    WSACleanup();
+    return 0;
+}
+
+// ---------------- System Stats (Zero PerformanceCounter) ----------------
+static void UpdateSystemStats(void) {
+    // Clock
+    static const wchar_t* DAYS[7] = { L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat" };
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wsprintfW(g_clockText, L"%s %02d:%02d:%02d", DAYS[st.wDayOfWeek % 7], st.wHour, st.wMinute, st.wSecond);
+
+    // CPU % via GetSystemTimes
+    FILETIME ftIdle, ftKernel, ftUser;
+    if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+        ULARGE_INTEGER idle, kernel, user;
+        idle.LowPart = ftIdle.dwLowDateTime; idle.HighPart = ftIdle.dwHighDateTime;
+        kernel.LowPart = ftKernel.dwLowDateTime; kernel.HighPart = ftKernel.dwHighDateTime;
+        user.LowPart = ftUser.dwLowDateTime; user.HighPart = ftUser.dwHighDateTime;
+        if (g_hasPrevCpu) {
+            ULONGLONG dIdle = idle.QuadPart - g_prevIdle.QuadPart;
+            ULONGLONG dKern = kernel.QuadPart - g_prevKernel.QuadPart;
+            ULONGLONG dUser = user.QuadPart - g_prevUser.QuadPart;
+            ULONGLONG dTotal = dKern + dUser;
+            if (dTotal > 0) {
+                double pct = (double)(dTotal - dIdle) * 100.0 / (double)dTotal;
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                g_cpuPct = (int)(pct + 0.5);
+            }
+        }
+        g_prevIdle = idle; g_prevKernel = kernel; g_prevUser = user;
+        g_hasPrevCpu = 1;
+    }
+
+    // RAM via GlobalMemoryStatusEx
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        g_memTotalG = (double)ms.ullTotalPhys / 1e9;
+        g_memUsedG = (double)(ms.ullTotalPhys - ms.ullAvailPhys) / 1e9;
+    }
+
+    // Battery via GetSystemPowerStatus
+    SYSTEM_POWER_STATUS sps;
+    if (GetSystemPowerStatus(&sps)) {
+        if (sps.BatteryLifePercent <= 100) g_batPct = sps.BatteryLifePercent;
+        g_batCharging = (sps.ACLineStatus == 1) || ((sps.BatteryFlag & 8) != 0);
+    }
+}
+
+// ---------------- Lightweight TopBar Extensions ----------------
+static COLORREF ParseHexColor(const char* s, COLORREF defVal) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '#') s++;
+    unsigned int r = 0, g = 0, b = 0;
+    if (strlen(s) >= 6 && sscanf(s, "%02x%02x%02x", &r, &g, &b) == 3) {
+        return RGB(r, g, b);
+    }
+    return defVal;
+}
+
+static void TrimAscii(char* s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+    char* p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static int StrContainsCaseInsensitive(const char* hay, const char* needle) {
+    if (!needle || !needle[0]) return 1;
+    size_t nlen = strlen(needle);
+    for (const char* p = hay; *p; p++) {
+        if (_strnicmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int CmpBarExt(const void* a, const void* b) {
+    return _stricmp(((const BarExt*)a)->name, ((const BarExt*)b)->name);
+}
+
+static void LoadBarExtFile(const wchar_t* path) {
+    if (g_extCount >= MAX_EXT) return;
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(hf, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > 65536) { CloseHandle(hf); return; }
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { CloseHandle(hf); return; }
+    DWORD rd = 0;
+    ReadFile(hf, buf, sz, &rd, NULL);
+    CloseHandle(hf);
+    buf[rd] = '\0';
+
+    BarExt ext;
+    ZeroMemory(&ext, sizeof(ext));
+    ext.intervalMs = 10000;
+    ext.colorOn = COL_CYAN;
+    ext.colorOff = COL_MUTED;
+
+    char* line = buf;
+    while (*line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        TrimAscii(line);
+        if (line[0] && line[0] != '#' && line[0] != ';') {
+            char* eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                char* key = line;
+                char* val = eq + 1;
+                TrimAscii(key);
+                TrimAscii(val);
+                if (_stricmp(key, "name") == 0) lstrcpynA(ext.name, val, sizeof(ext.name));
+                else if (_stricmp(key, "label") == 0) Utf8ToWide(val, -1, ext.label, 32);
+                else if (_stricmp(key, "interval_sec") == 0) {
+                    int sec = atoi(val);
+                    if (sec < 2) sec = 2;
+                    if (sec > 3600) sec = 3600;
+                    ext.intervalMs = (DWORD)sec * 1000;
+                }
+                else if (_stricmp(key, "status_cmd") == 0) lstrcpynA(ext.statusCmd, val, sizeof(ext.statusCmd));
+                else if (_stricmp(key, "click_cmd") == 0) lstrcpynA(ext.clickCmd, val, sizeof(ext.clickCmd));
+                else if (_stricmp(key, "on_match") == 0) lstrcpynA(ext.onMatch, val, sizeof(ext.onMatch));
+                else if (_stricmp(key, "show_output") == 0) ext.showOutput = atoi(val) ? 1 : 0;
+                else if (_stricmp(key, "color_on") == 0) ext.colorOn = ParseHexColor(val, COL_CYAN);
+                else if (_stricmp(key, "color_off") == 0) ext.colorOff = ParseHexColor(val, COL_MUTED);
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(buf);
+
+    if (ext.label[0] && ext.statusCmd[0]) {
+        if (!ext.name[0]) WideCharToMultiByte(CP_UTF8, 0, ext.label, -1, ext.name, sizeof(ext.name), NULL, NULL);
+        lstrcpynW(ext.display, ext.label, 32);
+        g_exts[g_extCount++] = ext;
+    }
+}
+
+static void LoadBarExtensions(void) {
+    g_extCount = 0;
+    wchar_t dir[MAX_PATH];
+    wsprintfW(dir, L"%s\\extensions", g_configDir);
+    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) return;
+
+    const wchar_t* pats[2] = { L"*.ext", L"*.ini" };
+    for (int pi = 0; pi < 2; pi++) {
+        wchar_t pat[MAX_PATH];
+        wsprintfW(pat, L"%s\\%s", dir, pats[pi]);
+        WIN32_FIND_DATAW fd;
+        HANDLE hf = FindFirstFileW(pat, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_extCount < MAX_EXT) {
+                    wchar_t full[MAX_PATH];
+                    wsprintfW(full, L"%s\\%s", dir, fd.cFileName);
+                    LoadBarExtFile(full);
+                }
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+    }
+    if (g_extCount > 1) qsort(g_exts, g_extCount, sizeof(BarExt), CmpBarExt);
+}
+
+static int RunCmdCaptureUtf8(const char* cmdUtf8, char* outBuf, int outCap, DWORD* exitCodeOut) {
+    outBuf[0] = '\0';
+    if (exitCodeOut) *exitCodeOut = 1;
+    wchar_t cmdW[1024];
+    Utf8ToWide(cmdUtf8, -1, cmdW, 1024);
+    if (!cmdW[0]) return 0;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 0;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = NULL;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(NULL, cmdW, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(hRead);
+        CloseHandle(hWrite);
+        return 0;
+    }
+    CloseHandle(hWrite);
+
+    int total = 0;
+    DWORD avail = 0;
+    DWORD waitStart = GetTickCount();
+    while (total < outCap - 1) {
+        if (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD rd = 0;
+            if (!ReadFile(hRead, outBuf + total, (DWORD)(outCap - 1 - total), &rd, NULL) || rd == 0) break;
+            total += (int)rd;
+        } else {
+            if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                // Drain remaining bytes
+                while (total < outCap - 1 && PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                    DWORD rd = 0;
+                    if (!ReadFile(hRead, outBuf + total, (DWORD)(outCap - 1 - total), &rd, NULL) || rd == 0) break;
+                    total += (int)rd;
+                }
+                break;
+            }
+            if (GetTickCount() - waitStart > 3500) {
+                TerminateProcess(pi.hProcess, 1);
+                break;
+            }
+        }
+    }
+    outBuf[total] = '\0';
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    if (exitCodeOut) *exitCodeOut = ec;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hRead);
+    TrimAscii(outBuf);
+    return 1;
+}
+
+static DWORD WINAPI ExtThreadProc(LPVOID param) {
+    (void)param;
+    while (InterlockedCompareExchange(&g_running, 0, 0)) {
+        if (!g_toolExtensions) {
+            if (g_evExtRefresh) WaitForSingleObject(g_evExtRefresh, 1000);
+            else Sleep(1000);
+            continue;
+        }
+        DWORD now = GetTickCount();
+        int anyChanged = 0;
+        for (int i = 0; i < g_extCount && InterlockedCompareExchange(&g_running, 0, 0); i++) {
+            char statusCmd[512] = "", onMatch[64] = "";
+            wchar_t label[32] = L"";
+            int showOut = 0, prevOn = 0, prevHas = 0;
+            wchar_t prevDisp[32] = L"";
+            DWORD intervalMs = 10000, lastPoll = 0;
+
+            EnterCriticalSection(&g_extLock);
+            lstrcpynA(statusCmd, g_exts[i].statusCmd, sizeof(statusCmd));
+            lstrcpynA(onMatch, g_exts[i].onMatch, sizeof(onMatch));
+            lstrcpynW(label, g_exts[i].label, 32);
+            showOut = g_exts[i].showOutput;
+            prevOn = g_exts[i].isOn;
+            prevHas = g_exts[i].hasResult;
+            lstrcpynW(prevDisp, g_exts[i].display, 32);
+            intervalMs = g_exts[i].intervalMs;
+            lastPoll = g_exts[i].lastPoll;
+            LeaveCriticalSection(&g_extLock);
+
+            if (prevHas && (now - lastPoll < intervalMs)) continue;
+
+            char out[1024];
+            DWORD ec = 1;
+            int ok = RunCmdCaptureUtf8(statusCmd, out, sizeof(out), &ec);
+            int isOn = 0;
+            wchar_t newDisp[32];
+            lstrcpynW(newDisp, label, 32);
+            if (ok) {
+                if (onMatch[0]) isOn = StrContainsCaseInsensitive(out, onMatch);
+                else isOn = (ec == 0);
+                if (showOut && out[0]) {
+                    char* nl = strchr(out, '\n');
+                    if (nl) *nl = '\0';
+                    TrimAscii(out);
+                    Utf8ToWide(out, -1, newDisp, 32);
+                }
+            }
+
+            EnterCriticalSection(&g_extLock);
+            g_exts[i].lastPoll = GetTickCount();
+            g_exts[i].hasResult = 1;
+            g_exts[i].isOn = isOn;
+            lstrcpynW(g_exts[i].display, newDisp, 32);
+            LeaveCriticalSection(&g_extLock);
+
+            if (!prevHas || isOn != prevOn || lstrcmpW(newDisp, prevDisp) != 0) {
+                anyChanged = 1;
+            }
+        }
+        if (anyChanged && g_hwndBar) {
+            PostMessageW(g_hwndBar, WM_APP_WS_UPDATED, 0, 0);
+        }
+        if (g_evExtRefresh) {
+            WaitForSingleObject(g_evExtRefresh, 1000);
+        } else {
+            Sleep(1000);
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI ExtClickThreadProc(LPVOID param) {
+    int idx = (int)(INT_PTR)param;
+    char clickCmd[512] = "";
+    EnterCriticalSection(&g_extLock);
+    if (idx >= 0 && idx < g_extCount) {
+        lstrcpynA(clickCmd, g_exts[idx].clickCmd, sizeof(clickCmd));
+    }
+    LeaveCriticalSection(&g_extLock);
+
+    if (clickCmd[0]) {
+        wchar_t cmdW[1024];
+        Utf8ToWide(clickCmd, -1, cmdW, 1024);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        ZeroMemory(&pi, sizeof(pi));
+        if (CreateProcessW(NULL, cmdW, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 8000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        EnterCriticalSection(&g_extLock);
+        if (idx >= 0 && idx < g_extCount) g_exts[idx].lastPoll = 0; // force immediate re-poll
+        LeaveCriticalSection(&g_extLock);
+        if (g_evExtRefresh) SetEvent(g_evExtRefresh);
+    }
+    return 0;
+}
+
+// ---------------- AppBar & TopBar ----------------
+static void SetAppBarPos(HWND hwnd) {
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    APPBARDATA abd;
+    ZeroMemory(&abd, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = hwnd;
+    abd.uEdge = ABE_TOP;
+    abd.rc.left = 0;
+    abd.rc.top = 0;
+    abd.rc.right = sw;
+    abd.rc.bottom = g_barHeight;
+    SHAppBarMessage(ABM_QUERYPOS, &abd);
+    abd.rc.bottom = abd.rc.top + g_barHeight;
+    SHAppBarMessage(ABM_SETPOS, &abd);
+    SetWindowPos(hwnd, NULL, abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left, g_barHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    WsSendText("command wm-redraw");
+    TrimWorkingSet();
+}
+
+static void RegisterAppBar(HWND hwnd) {
+    if (g_appBarReg) return;
+    APPBARDATA abd;
+    ZeroMemory(&abd, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = hwnd;
+    abd.uCallbackMessage = WM_APP_BAR_CB;
+    SHAppBarMessage(ABM_NEW, &abd);
+    g_appBarReg = 1;
+    SetAppBarPos(hwnd);
+}
+
+static void UnregisterAppBar(HWND hwnd) {
+    if (!g_appBarReg) return;
+    APPBARDATA abd;
+    ZeroMemory(&abd, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = hwnd;
+    SHAppBarMessage(ABM_REMOVE, &abd);
+    g_appBarReg = 0;
+}
+
+static int MeasureTextW(HDC hdc, HFONT font, const wchar_t* text) {
+    HFONT old = (HFONT)SelectObject(hdc, font);
+    SIZE sz = {0, 0};
+    GetTextExtentPoint32W(hdc, text, lstrlenW(text), &sz);
+    SelectObject(hdc, old);
+    return sz.cx;
+}
+
+static void DrawTextCell(HDC hdc, HFONT font, const wchar_t* text, RECT* rc, COLORREF color, UINT fmt) {
+    HFONT old = (HFONT)SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    DrawTextW(hdc, text, -1, rc, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(hdc, old);
+}
+
+static const char* BarHitTest(int x, int y) {
+    POINT pt = { x, y };
+    if (PtInRect(&g_rcMenu, pt)) return "menu";
+    if (PtInRect(&g_rcApps, pt)) return "apps";
+    if (PtInRect(&g_rcTopCpu, pt)) return "cpu";
+    if (PtInRect(&g_rcTopMem, pt)) return "mem";
+    if (PtInRect(&g_rcTopBat, pt)) return "bat";
+    if (PtInRect(&g_rcFocus, pt)) return "focus";
+    if (PtInRect(&g_rcCtrl, pt)) return "ctrl";
+
+    static char wsBuf[48];
+    EnterCriticalSection(&g_stateLock);
+    for (int i = 0; i < g_wsCount; i++) {
+        if (PtInRect(&g_ws[i].hitRect, pt)) {
+            char nm[32];
+            WideCharToMultiByte(CP_UTF8, 0, g_ws[i].name, -1, nm, sizeof(nm), NULL, NULL);
+            snprintf(wsBuf, sizeof(wsBuf), "ws:%s", nm);
+            LeaveCriticalSection(&g_stateLock);
+            return wsBuf;
+        }
+    }
+    LeaveCriticalSection(&g_stateLock);
+
+    EnterCriticalSection(&g_extLock);
+    for (int i = 0; i < g_extCount; i++) {
+        if (PtInRect(&g_exts[i].hitRect, pt)) {
+            snprintf(wsBuf, sizeof(wsBuf), "ext:%d", i);
+            LeaveCriticalSection(&g_extLock);
+            return wsBuf;
+        }
+    }
+    LeaveCriticalSection(&g_extLock);
+    return "";
+}
+
+static void PaintTopBar(HWND hwnd, HDC hdcOut) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC hdc = CreateCompatibleDC(hdcOut);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+    FillRect(hdc, &rc, g_brBg);
+
+    int padX = Px(8);
+    int gap = Px(8);
+
+    // Left: Menu icon
+    const wchar_t* menuTxt = L"\u2630";
+    int menuW = MeasureTextW(hdc, g_fontIcon, menuTxt) + Px(10);
+    g_rcMenu.left = padX; g_rcMenu.top = 0; g_rcMenu.right = padX + menuW; g_rcMenu.bottom = h;
+    DrawTextCell(hdc, g_fontIcon, menuTxt, &g_rcMenu, strcmp(g_hoverId, "menu") == 0 ? COL_CYAN : COL_ACCENT, DT_CENTER);
+    int lx = g_rcMenu.right + Px(4);
+
+    // Copy workspace state
+    WorkspaceInfo wsCopy[MAX_WS];
+    int wsCount = 0;
+    wchar_t titleCopy[128];
+    int lockedCopy = 0;
+    EnterCriticalSection(&g_stateLock);
+    wsCount = g_wsCount;
+    for (int i = 0; i < wsCount; i++) wsCopy[i] = g_ws[i];
+    lstrcpynW(titleCopy, g_focusedTitle, 128);
+    lockedCopy = g_focusLocked;
+    LeaveCriticalSection(&g_stateLock);
+
+    // Left: Workspaces
+    for (int i = 0; i < wsCount; i++) {
+        const wchar_t* label = wsCopy[i].isScratch ? L"\u25C6" : wsCopy[i].name;
+        int tw = MeasureTextW(hdc, g_fontBar, label) + Px(12);
+        RECT wr = { lx, 0, lx + tw, h };
+        wsCopy[i].hitRect = wr;
+
+        char nm[32], hkey[40];
+        WideCharToMultiByte(CP_UTF8, 0, wsCopy[i].name, -1, nm, sizeof(nm), NULL, NULL);
+        snprintf(hkey, sizeof(hkey), "ws:%s", nm);
+
+        if (wsCopy[i].isScratch) {
+            // Subtle compact pill for active scratchpad workspace
+            RECT pill = { wr.left + Px(2), Px(4), wr.right - Px(2), h - Px(4) };
+            FillRect(hdc, &pill, wsCopy[i].hasFocus ? g_brSel : g_brCard);
+            HPEN oldP = (HPEN)SelectObject(hdc, wsCopy[i].hasFocus ? g_penAccent : g_penBorder);
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, pill.left, pill.top, pill.right, pill.bottom);
+            SelectObject(hdc, oldBr);
+            SelectObject(hdc, oldP);
+            DrawTextCell(hdc, g_fontBar, label, &wr, wsCopy[i].hasFocus ? COL_CYAN : COL_ACCENT, DT_CENTER);
+        } else {
+            COLORREF c = wsCopy[i].hasFocus ? COL_ACCENT :
+                         wsCopy[i].isDisplayed ? COL_FG :
+                         (strcmp(g_hoverId, hkey) == 0 ? COL_TITLE : COL_MUTED);
+            DrawTextCell(hdc, g_fontBar, label, &wr, c, DT_CENTER);
+            if (wsCopy[i].hasFocus) {
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penAccent);
+                MoveToEx(hdc, wr.left + Px(3), h - Px(1), NULL);
+                LineTo(hdc, wr.right - Px(3), h - Px(1));
+                SelectObject(hdc, oldP);
+            }
+        }
+        lx = wr.right + Px(2);
+    }
+    EnterCriticalSection(&g_stateLock);
+    for (int i = 0; i < wsCount; i++) {
+        for (int j = 0; j < g_wsCount; j++) {
+            if (lstrcmpW(g_ws[j].name, wsCopy[i].name) == 0) {
+                g_ws[j].hitRect = wsCopy[i].hitRect;
+                break;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_stateLock);
+
+    // Center: Apps button
+    const wchar_t* appsTxt = L"Apps";
+    int appsW = MeasureTextW(hdc, g_fontBar, appsTxt) + Px(24);
+    g_rcApps.left = (w - appsW) / 2; g_rcApps.top = 0; g_rcApps.right = g_rcApps.left + appsW; g_rcApps.bottom = h;
+    if (strcmp(g_hoverId, "apps") == 0 || (g_expVisible && g_expMode == 1)) {
+        RECT pill = { g_rcApps.left, Px(3), g_rcApps.right, h - Px(3) };
+        FillRect(hdc, &pill, g_brCard);
+    }
+    DrawTextCell(hdc, g_fontBar, appsTxt, &g_rcApps,
+                 (g_expVisible && g_expMode == 1) ? COL_CYAN :
+                 (strcmp(g_hoverId, "apps") == 0 ? COL_ACCENT : COL_TITLE), DT_CENTER);
+
+    // Left: Active window title (clamped to never overlap center Apps)
+    if (titleCopy[0]) {
+        int maxW = g_rcApps.left - lx - Px(18);
+        if (maxW > Px(48)) {
+            RECT tr = { lx + Px(10), 0, lx + Px(10) + maxW, h };
+            DrawTextCell(hdc, g_fontBar, titleCopy, &tr, COL_TITLE, DT_LEFT | DT_END_ELLIPSIS);
+        }
+    }
+
+    // Right side (right-to-left) with balanced DPI-scaled gaps
+    int rx = w - padX;
+    int rGap = Px(10);
+
+    // Gear
+    const wchar_t* ctrlTxt = L"\u2699";
+    int ctrlW = MeasureTextW(hdc, g_fontIcon, ctrlTxt) + Px(10);
+    g_rcCtrl.right = rx; g_rcCtrl.left = rx - ctrlW; g_rcCtrl.top = 0; g_rcCtrl.bottom = h;
+    DrawTextCell(hdc, g_fontIcon, ctrlTxt, &g_rcCtrl, strcmp(g_hoverId, "ctrl") == 0 ? COL_CYAN : COL_ACCENT, DT_CENTER);
+    rx = g_rcCtrl.left - Px(4);
+
+    // Focus lock
+    const wchar_t* lockTxt = lockedCopy ? L"\U0001F512" : L"\U0001F513";
+    int lockW = MeasureTextW(hdc, g_fontIcon, lockTxt) + Px(10);
+    g_rcFocus.right = rx; g_rcFocus.left = rx - lockW; g_rcFocus.top = 0; g_rcFocus.bottom = h;
+    DrawTextCell(hdc, g_fontIcon, lockTxt, &g_rcFocus, lockedCopy ? COL_ACCENT : (strcmp(g_hoverId, "focus") == 0 ? COL_FG : COL_CYAN), DT_CENTER);
+    rx = g_rcFocus.left - rGap;
+
+    // Battery (clickable -> Power profile submenu)
+    wchar_t batTxt[32];
+    wsprintfW(batTxt, L"%d%%", g_batPct);
+    int batW = MeasureTextW(hdc, g_fontBar, batTxt) + Px(6);
+    RECT batR = { rx - batW, 0, rx, h };
+    g_rcTopBat = batR;
+    {
+        int hov = (strcmp(g_hoverId, "bat") == 0);
+        int act = (g_ctrlVisible && g_ctrlTab == 0);
+        if (hov || act) {
+            RECT pill = { batR.left, Px(3), batR.right, h - Px(3) };
+            FillRect(hdc, &pill, g_brCard);
+        }
+        COLORREF batCol = (g_batPct <= 15 && !g_batCharging) ? COL_CRIT : (act ? COL_CYAN : (hov ? COL_ACCENT : COL_FG));
+        DrawTextCell(hdc, g_fontBar, batTxt, &batR, batCol, DT_CENTER);
+    }
+    rx = batR.left - rGap;
+
+    // RAM (clickable -> top memory popup)
+    wchar_t memTxt[48];
+    swprintf(memTxt, 48, L"%.1f/%.1fG", g_memUsedG, g_memTotalG);
+    int memW = MeasureTextW(hdc, g_fontBar, memTxt) + Px(6);
+    RECT memR = { rx - memW, 0, rx, h };
+    g_rcTopMem = memR;
+    {
+        int hov = (strcmp(g_hoverId, "mem") == 0);
+        int act = (g_pmVisible && g_pmMode == 1);
+        if (hov || act) {
+            RECT pill = { memR.left, Px(3), memR.right, h - Px(3) };
+            FillRect(hdc, &pill, g_brCard);
+        }
+        DrawTextCell(hdc, g_fontBar, memTxt, &memR, act ? COL_CYAN : (hov ? COL_ACCENT : COL_FG), DT_CENTER);
+    }
+    rx = memR.left - rGap;
+
+    // CPU (clickable -> top CPU popup)
+    wchar_t cpuTxt[32];
+    wsprintfW(cpuTxt, L"CPU %d%%", g_cpuPct);
+    int cpuW = MeasureTextW(hdc, g_fontBar, cpuTxt) + Px(6);
+    RECT cpuR = { rx - cpuW, 0, rx, h };
+    g_rcTopCpu = cpuR;
+    {
+        int hov = (strcmp(g_hoverId, "cpu") == 0);
+        int act = (g_pmVisible && g_pmMode == 0);
+        if (hov || act) {
+            RECT pill = { cpuR.left, Px(3), cpuR.right, h - Px(3) };
+            FillRect(hdc, &pill, g_brCard);
+        }
+        DrawTextCell(hdc, g_fontBar, cpuTxt, &cpuR, act ? COL_CYAN : (hov ? COL_ACCENT : COL_FG), DT_CENTER);
+    }
+    rx = cpuR.left - rGap;
+
+    // Clock (never overlap center Apps)
+    int clkW = MeasureTextW(hdc, g_fontBar, g_clockText) + Px(2);
+    if (rx - clkW > g_rcApps.right + Px(12)) {
+        RECT clkR = { rx - clkW, 0, rx, h };
+        DrawTextCell(hdc, g_fontBar, g_clockText, &clkR, COL_CYAN, DT_RIGHT);
+        rx = clkR.left - rGap;
+    }
+
+    // Extension pills (right-to-left, left of clock)
+    if (g_extCount > 0 && g_toolExtensions) {
+        BarExt extCopy[MAX_EXT];
+        int extCnt = 0;
+        EnterCriticalSection(&g_extLock);
+        extCnt = g_extCount;
+        for (int i = 0; i < extCnt; i++) extCopy[i] = g_exts[i];
+        LeaveCriticalSection(&g_extLock);
+
+        for (int i = extCnt - 1; i >= 0; i--) {
+            char hkey[24];
+            snprintf(hkey, sizeof(hkey), "ext:%d", i);
+            int hovered = (strcmp(g_hoverId, hkey) == 0);
+            int dotSz = Px(5);
+            int txtW = MeasureTextW(hdc, g_fontBar, extCopy[i].display);
+            int pillW = Px(6) + dotSz + Px(4) + txtW + Px(6);
+            if (rx - pillW <= g_rcApps.right + Px(10)) {
+                ZeroMemory(&extCopy[i].hitRect, sizeof(RECT));
+                continue;
+            }
+            RECT er = { rx - pillW, Px(4), rx, h - Px(4) };
+            // Full-height hit rect for easy clicking
+            RECT hrExt = { er.left, 0, er.right, h };
+            extCopy[i].hitRect = hrExt;
+
+            if (hovered || extCopy[i].isOn) {
+                FillRect(hdc, &er, hovered ? g_brHover : g_brCard);
+                HPEN oldP = (HPEN)SelectObject(hdc, hovered ? g_penAccent : g_penBorder);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, er.left, er.top, er.right, er.bottom);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldP);
+            }
+
+            // Status dot
+            COLORREF dotCol = extCopy[i].isOn ? extCopy[i].colorOn : extCopy[i].colorOff;
+            HBRUSH dotBr = CreateSolidBrush(dotCol);
+            HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, dotBr);
+            HPEN oldP = (HPEN)SelectObject(hdc, nullPen);
+            int dx = er.left + Px(6);
+            int dy = (h - dotSz) / 2;
+            Ellipse(hdc, dx, dy, dx + dotSz, dy + dotSz);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+            DeleteObject(dotBr);
+
+            RECT tr = { dx + dotSz + Px(4), 0, er.right - Px(4), h };
+            DrawTextCell(hdc, g_fontBar, extCopy[i].display, &tr,
+                         extCopy[i].isOn ? extCopy[i].colorOn : (hovered ? COL_FG : COL_MUTED2), DT_LEFT);
+
+            rx = er.left - Px(8);
+        }
+
+        EnterCriticalSection(&g_extLock);
+        for (int i = 0; i < extCnt && i < g_extCount; i++) g_exts[i].hitRect = extCopy[i].hitRect;
+        LeaveCriticalSection(&g_extLock);
+    }
+
+    // Subtle bottom hairline separator
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        MoveToEx(hdc, 0, h - 1, NULL);
+        LineTo(hdc, w, h - 1);
+        SelectObject(hdc, oldP);
+    }
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+}
+
+static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE:
+            RegisterAppBar(hwnd);
+            SetTimer(hwnd, TIMER_STATS, 1000, NULL);
+            SetTimer(hwnd, TIMER_HOTBAR, 150, NULL);
+            SetTimer(hwnd, TIMER_START_WATCH, 120, NULL);
+            return 0;
+
+        case WM_TIMER:
+            if (wp == TIMER_STATS) {
+                UpdateSystemStats();
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (wp == TIMER_HOTBAR) {
+                // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
+                DWORD now = GetTickCount();
+                if (g_toolAutoPower && (now - g_lastPowerCheck >= 2500)) {
+                    g_lastPowerCheck = now;
+                    SYSTEM_POWER_STATUS sps;
+                    if (GetSystemPowerStatus(&sps) && sps.ACLineStatus != 255 && sps.ACLineStatus != g_lastAcLine) {
+                        g_lastAcLine = sps.ACLineStatus;
+                        SetPowerScheme(sps.ACLineStatus == 1 ? &GUID_HIGH_PERF : &GUID_BALANCED);
+                    }
+                }
+                // Top-center hotzone dwell trigger for Expose
+                if (!g_toolHotbar) { g_dwellStart = 0; return 0; }
+                POINT pt;
+                if (GetCursorPos(&pt)) {
+                    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi; mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(hm, &mi)) {
+                        int mw = mi.rcMonitor.right - mi.rcMonitor.left;
+                        int midMin = mi.rcMonitor.left + (int)(mw * 0.35);
+                        int midMax = mi.rcMonitor.left + (int)(mw * 0.65);
+                        int inZone = (pt.y <= mi.rcMonitor.top + 8 && pt.x >= midMin && pt.x <= midMax);
+                        if (inZone) {
+                            if (g_dwellStart == 0) g_dwellStart = now;
+                            else if ((now - g_dwellStart >= 180) && (now - g_lastHotbar >= 1200)) {
+                                g_lastHotbar = now;
+                                g_dwellStart = 0;
+                                ToggleExpose();
+                            }
+                        } else {
+                            g_dwellStart = 0;
+                        }
+                    }
+                }
+            } else if (wp == TIMER_START_WATCH) {
+                if (!g_toolStartExpose) {
+                    if (g_expVisible && g_expAutoShown) HideExpose();
+                    return 0;
+                }
+                HWND fg = GetForegroundWindow();
+                int isStart = 0;
+                int isSelf = 0;
+                if (fg) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(fg, &pid);
+                    if (pid == GetCurrentProcessId()) {
+                        isSelf = 1;
+                    } else if (pid != 0) {
+                        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                        if (hp) {
+                            wchar_t path[MAX_PATH];
+                            DWORD sz = MAX_PATH;
+                            if (QueryFullProcessImageNameW(hp, 0, path, &sz)) {
+                                const wchar_t* base = wcsrchr(path, L'\\');
+                                base = base ? base + 1 : path;
+                                if (_wcsicmp(base, L"StartMenuExperienceHost.exe") == 0 ||
+                                    _wcsicmp(base, L"SearchHost.exe") == 0) {
+                                    isStart = 1;
+                                }
+                            }
+                            CloseHandle(hp);
+                        }
+                    }
+                }
+                if (isStart && !g_expVisible) {
+                    ShowExpose(1);
+                } else if (!isStart && g_expVisible && g_expAutoShown && !isSelf) {
+                    HideExpose();
+                }
+            }
+            return 0;
+
+        case WM_APP_WS_UPDATED:
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+
+        case WM_APP_TOGGLE_CTRL:
+            ToggleControl();
+            return 0;
+
+        case WM_APP_OPEN_CTRL_PAGE: {
+            int pg = (int)wp;
+            int tab = 0, mode = 0;
+            if (pg == 1)      { tab = 0; mode = 1; } // Power
+            else if (pg == 2) { tab = 2; mode = 1; } // Display
+            else if (pg == 3) { tab = 1; mode = 1; } // Fans
+            else if (pg == 4) { tab = 4; mode = 1; } // System (Taskbar/Vantage)
+            else if (pg == 5) { tab = 4; mode = 1; } // Session (inside System)
+            else if (pg == 6) { tab = 5; mode = 1; } // Tools
+            else              { tab = 0; mode = 0; } // Default root -> group-pick
+            if (g_ctrlVisible && g_ctrlTab == tab && g_ctrlMode == mode) {
+                HideControl();
+            } else {
+                g_ctrlTab = tab;
+                g_ctrlMode = mode;
+                g_ctrlSel = 0;
+                g_ctrlHoverTab = -1;
+                g_ctrlHoverItem = -1;
+                g_ctrlVisible = 1;
+                ResizeControlForPage();
+                ShowWindow(g_hwndCtrl, SW_SHOW);
+                SetForegroundWindow(g_hwndCtrl);
+                SetFocus(g_hwndCtrl);
+            }
+            return 0;
+        }
+
+        case WM_APP_TOGGLE_EXPOSE:
+            ToggleExpose();
+            return 0;
+
+        case WM_APP_TOGGLE_TERM:
+            if (g_toolTermSwitcher) ToggleTermSwitcher();
+            return 0;
+
+        case WM_DISPLAYCHANGE:
+            SetAppBarPos(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+
+        case WM_APP_QUIT:
+            QuitAll();
+            return 0;
+
+        case WM_APP_BAR_CB:
+            if (wp == ABN_POSCHANGED) SetAppBarPos(hwnd);
+            return 0;
+
+        case WM_APP_TRAY:
+            if (LOWORD(lp) == WM_LBUTTONUP) {
+                ToggleControl();
+            } else if (LOWORD(lp) == WM_RBUTTONUP) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HMENU menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"Open Control (Win+Shift+O)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quit T480s Control");
+                SetForegroundWindow(hwnd);
+                UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL);
+                DestroyMenu(menu);
+                if (cmd == ID_TRAY_OPEN) ShowControl();
+                else if (cmd == ID_TRAY_QUIT) QuitAll();
+            }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            const char* id = BarHitTest(x, y);
+            if (strcmp(id, g_hoverId) != 0) {
+                lstrcpynA(g_hoverId, id, sizeof(g_hoverId));
+                InvalidateRect(hwnd, NULL, FALSE);
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetCursor(LoadCursorW(NULL, id[0] ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_hoverId[0]) {
+                g_hoverId[0] = '\0';
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            const char* id = BarHitTest(x, y);
+            if (strcmp(id, "menu") == 0 || strcmp(id, "ctrl") == 0) {
+                ToggleControl();
+            } else if (strcmp(id, "apps") == 0) {
+                ToggleExpose();
+            } else if (strcmp(id, "cpu") == 0) {
+                ToggleProcMon(0);
+            } else if (strcmp(id, "mem") == 0) {
+                ToggleProcMon(1);
+            } else if (strcmp(id, "bat") == 0) {
+                PostMessageW(hwnd, WM_APP_OPEN_CTRL_PAGE, 1, 0);
+            } else if (strcmp(id, "focus") == 0) {
+                int locked = 0;
+                EnterCriticalSection(&g_stateLock);
+                locked = g_focusLocked;
+                LeaveCriticalSection(&g_stateLock);
+                wchar_t exe[MAX_PATH];
+                wsprintfW(exe, L"%s\\focus-lock.exe", g_configDir);
+                LaunchHidden(exe, locked ? L"stop" : L"prompt");
+            } else if (strncmp(id, "ws:", 3) == 0) {
+                char cmd[96];
+                snprintf(cmd, sizeof(cmd), "command focus --workspace %s", id + 3);
+                if (WsSendText(cmd)) {
+                    WsSendText("query workspaces");
+                } else {
+                    // Fallback only if WS disconnected
+                    wchar_t wname[32];
+                    Utf8ToWide(id + 3, -1, wname, 32);
+                    wchar_t args[96];
+                    wsprintfW(args, L"command focus --workspace %s", wname);
+                    LaunchHidden(L"C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe", args);
+                }
+            } else if (strncmp(id, "ext:", 4) == 0) {
+                int idx = atoi(id + 4);
+                HANDLE ht = CreateThread(NULL, 0, ExtClickThreadProc, (LPVOID)(INT_PTR)idx, 0, NULL);
+                if (ht) CloseHandle(ht);
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintTopBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_DESTROY:
+            KillTimer(hwnd, TIMER_STATS);
+            KillTimer(hwnd, TIMER_HOTBAR);
+            KillTimer(hwnd, TIMER_START_WATCH);
+            UnregisterAppBar(hwnd);
+            PostQuitMessage(0);
+            return 0;
+    }
+    if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
+        g_appBarReg = 0;
+        RegisterAppBar(hwnd);
+        g_trayAdded = 0;
+        AddTrayIcon(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Control Popup (T480s Control - G-Helper Style) ----------------
+typedef struct {
+    const wchar_t* key;
+    const wchar_t* label;
+    const wchar_t* hint;
+    int subMenu; // reserved (-1 = action)
+    int actionId;
+} CtrlItem;
+
+typedef struct {
+    const wchar_t* key;
+    const wchar_t* shortName;
+    const wchar_t* title;
+    const CtrlItem* items;
+    int count;
+} CtrlPage;
+
+enum {
+    ACT_NONE = 0,
+    ACT_TRANSP, ACT_FOCUSLOCK, ACT_EXPOSE,
+    ACT_TERM_SWITCH, ACT_TABACRITTY,
+    ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
+    ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL,
+    ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
+    ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON,
+    ACT_LOCK, ACT_SLEEP, ACT_RESTART, ACT_POWEROFF,
+    ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT
+};
+
+static const CtrlItem g_pagePower[] = {
+    { L"1", L"Power Saver",      L"quiet",   -1, ACT_PWR_SAVER },
+    { L"2", L"Balanced",         L"default", -1, ACT_PWR_BAL },
+    { L"3", L"High Performance", L"max",     -1, ACT_PWR_HIGH }
+};
+static const CtrlItem g_pageFans[] = {
+    { L"1", L"BIOS (Auto)",       L"EC",     -1, ACT_FAN_BIOS },
+    { L"2", L"Smart",             L"curve",  -1, ACT_FAN_AUTO },
+    { L"3", L"Smart 1 (Quiet)",   L"mode 1", -1, ACT_FAN_QUIET },
+    { L"4", L"Smart 2 (Cool)",    L"mode 2", -1, ACT_FAN_COOL },
+    { L"5", L"Manual Level -1",   L"0..7",   -1, ACT_FAN_LVL_DN },
+    { L"6", L"Manual Level +1",   L"0..7",   -1, ACT_FAN_LVL_UP },
+    { L"7", L"Max (Level 7)",     L"full",   -1, ACT_FAN_MAX },
+    { L"8", L"Open TPFanCtrl2",   L"app",    -1, ACT_FAN_APP },
+    { L"9", L"ThrottleStop",      L"CPU",    -1, ACT_THROTTLE }
+};
+static const CtrlItem g_pageDisplay[] = {
+    { L"1", L"Brightness +10%", L"WMI",      -1, ACT_BRI_UP },
+    { L"2", L"Brightness -10%", L"WMI",      -1, ACT_BRI_DN },
+    { L"3", L"Night Light",     L"settings", -1, ACT_NIGHT },
+    { L"4", L"Monitor panel",   L"slider",   -1, ACT_MON_PANEL },
+    { L"5", L"Transparency",    L"toggle",   -1, ACT_TRANSP }
+};
+static const CtrlItem g_pageApps[] = {
+    { L"1", L"All Apps",          L"expose",        -1, ACT_EXPOSE },
+    { L"2", L"Terminal Switcher", L"Win+Alt+Enter", -1, ACT_TERM_SWITCH },
+    { L"3", L"Tabacritty",        L"shell",         -1, ACT_TABACRITTY },
+    { L"4", L"Focus Lock",        L"25m",           -1, ACT_FOCUSLOCK }
+};
+static const CtrlItem g_pageSystem[] = {
+    { L"1", L"Toggle Taskbar",  L"Win+B", -1, ACT_TASKBAR },
+    { L"2", L"Disable Vantage", L"Admin", -1, ACT_VANTAGE_OFF },
+    { L"3", L"Restore Vantage", L"Admin", -1, ACT_VANTAGE_ON },
+    { L"4", L"Lock",            L"Win+L", -1, ACT_LOCK },
+    { L"5", L"Suspend",         L"sleep", -1, ACT_SLEEP },
+    { L"6", L"Restart",         L"now",   -1, ACT_RESTART },
+    { L"7", L"Power off",       L"now",   -1, ACT_POWEROFF }
+};
+static const CtrlItem g_pageTools[] = {
+    { L"1", L"Terminal Switcher", L"", -1, ACT_TOOL_TERM },
+    { L"2", L"Start Menu Expose", L"", -1, ACT_TOOL_START },
+    { L"3", L"Top-Center Hotbar", L"", -1, ACT_TOOL_HOTBAR },
+    { L"4", L"Auto AC/DC Power",  L"", -1, ACT_TOOL_AUTOPWR },
+    { L"5", L"Bar Extensions",    L"", -1, ACT_TOOL_EXT }
+};
+
+static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
+    { L"1", L"Power",   L"Power profile",              g_pagePower,   3 },
+    { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    9 },
+    { L"3", L"Display", L"Display & brightness",       g_pageDisplay, 5 },
+    { L"4", L"Apps",    L"Apps & Terminal",            g_pageApps,    4 },
+    { L"5", L"System",  L"System & Session",           g_pageSystem,  7 },
+    { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   5 }
+};
+
+static void RefreshControlStatus(void) {
+    // 1. Live AC / Battery status (only when Control opens or updates)
+    SYSTEM_POWER_STATUS sps;
+    if (GetSystemPowerStatus(&sps)) {
+        g_ctrlOnAc = (sps.ACLineStatus == 1);
+        g_ctrlBatPct = (sps.BatteryLifePercent <= 100) ? (int)sps.BatteryLifePercent : g_batPct;
+        g_ctrlBatCharging = ((sps.BatteryFlag & 8) != 0);
+    }
+
+    // 2. Active Windows power scheme
+    GUID* pActive = NULL;
+    g_ctrlPowerScheme = -1;
+    if (PowerGetActiveScheme(NULL, &pActive) == ERROR_SUCCESS && pActive) {
+        if (IsEqualGUID(pActive, &GUID_SAVER)) g_ctrlPowerScheme = 0;
+        else if (IsEqualGUID(pActive, &GUID_BALANCED)) g_ctrlPowerScheme = 1;
+        else if (IsEqualGUID(pActive, &GUID_HIGH_PERF)) g_ctrlPowerScheme = 2;
+        LocalFree(pActive);
+    }
+
+    // 3. Read TPFanControl.ini once on open to stay in sync
+    wchar_t exe[MAX_PATH];
+    if (FindTPFanControl(exe, MAX_PATH)) {
+        wchar_t ini[MAX_PATH];
+        lstrcpynW(ini, exe, MAX_PATH);
+        wchar_t* sl = wcsrchr(ini, L'\\');
+        if (sl) lstrcpynW(sl + 1, L"TPFanControl.ini", MAX_PATH - (int)(sl + 1 - ini));
+        HANDLE hf = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(hf, NULL);
+            if (sz != INVALID_FILE_SIZE && sz < 131072) {
+                char* buf = (char*)malloc(sz + 1);
+                if (buf) {
+                    DWORD rd = 0;
+                    ReadFile(hf, buf, sz, &rd, NULL);
+                    buf[rd] = '\0';
+                    int activeVal = -1, manVal = -1;
+                    char* line = buf;
+                    while (*line) {
+                        char* nl = strchr(line, '\n');
+                        if (strncmp(line, "Active=", 7) == 0) activeVal = atoi(line + 7);
+                        else if (strncmp(line, "ManFanSpeed=", 12) == 0) manVal = atoi(line + 12);
+                        if (!nl) break;
+                        line = nl + 1;
+                    }
+                    free(buf);
+                    if (manVal >= 0 && manVal <= 7) g_fanLevel = manVal;
+                    if (activeVal == 0) g_ctrlFanMode = 0;
+                    else if (activeVal == 2) {
+                        if (manVal == 1) g_ctrlFanMode = 2;
+                        else if (manVal == 4) g_ctrlFanMode = 3;
+                        else g_ctrlFanMode = 1;
+                    } else if (activeVal == 3) {
+                        g_ctrlFanMode = (g_fanLevel >= 7) ? 5 : 4;
+                    }
+                }
+            }
+            CloseHandle(hf);
+        }
+    }
+}
+
+static const wchar_t* GetCtrlPowerShortLabel(void) {
+    if (g_ctrlPowerScheme == 0) return L"Saver";
+    if (g_ctrlPowerScheme == 1) return L"Balanced";
+    if (g_ctrlPowerScheme == 2) return L"High Perf";
+    return L"Custom";
+}
+
+static void GetCtrlFanShortLabel(wchar_t* out, int cap) {
+    switch (g_ctrlFanMode) {
+        case 0:  lstrcpynW(out, L"BIOS", cap); break;
+        case 1:  lstrcpynW(out, L"Smart", cap); break;
+        case 2:  lstrcpynW(out, L"Quiet", cap); break;
+        case 3:  lstrcpynW(out, L"Cool", cap); break;
+        case 4:  wsprintfW(out, L"Man L%d", g_fanLevel); break;
+        case 5:  lstrcpynW(out, L"Max", cap); break;
+        default: lstrcpynW(out, L"Fan --", cap); break;
+    }
+}
+
+static void FillRoundBox(HDC hdc, const RECT* rc, int radius, COLORREF fillCol, COLORREF borderCol, int borderPx) {
+    HBRUSH br = CreateSolidBrush(fillCol);
+    HPEN pen = borderPx > 0 ? CreatePen(PS_SOLID, borderPx, borderCol) : (HPEN)GetStockObject(NULL_PEN);
+    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, br);
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    RoundRect(hdc, rc->left, rc->top, rc->right, rc->bottom, radius, radius);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBr);
+    if (borderPx > 0) DeleteObject(pen);
+    DeleteObject(br);
+}
+
+static void ResizeControlForPage(void) {
+    RefreshControlStatus();
+    const CtrlPage* pg = &g_pages[g_ctrlTab];
+    int w = Px(520);
+    int headH = Px(44);
+    int tabBarH = Px(56);
+    int stripH = (g_ctrlTab == 0 || g_ctrlTab == 1) ? Px(38) : 0;
+    int cardPad = Px(10);
+    int rowStep = Px(38);
+    int footerH = Px(30);
+    int h = headH + tabBarH + Px(6) + cardPad + stripH + pg->count * rowStep + cardPad + footerH + Px(6);
+
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(10);
+    int y = wa.top + Px(6);
+    if (y + h > wa.bottom - Px(8)) y = wa.bottom - h - Px(8);
+    if (y < wa.top) y = wa.top;
+    SetWindowPos(g_hwndCtrl, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    InvalidateRect(g_hwndCtrl, NULL, FALSE);
+}
+
+static void RunControlAction(int act) {
+    switch (act) {
+        case ACT_TRANSP:      ToggleActiveWindowTransparency(92); break;
+        case ACT_FOCUSLOCK: {
+            wchar_t exe[MAX_PATH];
+            wsprintfW(exe, L"%s\\focus-lock.exe", g_configDir);
+            LaunchHidden(exe, L"prompt");
+            break;
+        }
+        case ACT_EXPOSE:      ToggleExpose(); break;
+        case ACT_TERM_SWITCH: ToggleTermSwitcher(); break;
+        case ACT_TABACRITTY:  LaunchTermProfile(L"ps"); break;
+        case ACT_PWR_SAVER:   SetPowerScheme(&GUID_SAVER); g_ctrlPowerScheme = 0; break;
+        case ACT_PWR_BAL:     SetPowerScheme(&GUID_BALANCED); g_ctrlPowerScheme = 1; break;
+        case ACT_PWR_HIGH:    SetPowerScheme(&GUID_HIGH_PERF); g_ctrlPowerScheme = 2; break;
+        case ACT_BRI_UP:      AdjustBrightness(10); break;
+        case ACT_BRI_DN:      AdjustBrightness(-10); break;
+        case ACT_NIGHT:       ShellOpen(L"ms-settings:nightlight", NULL, NULL); break;
+        case ACT_MON_PANEL:   RunPsHidden(L"monitor-panel.ps1", L""); break;
+        case ACT_FAN_BIOS:    SetFanMode("bios"); break;
+        case ACT_FAN_AUTO:    SetFanMode("auto"); break;
+        case ACT_FAN_QUIET:   SetFanMode("quiet"); break;
+        case ACT_FAN_COOL:    SetFanMode("cool"); break;
+        case ACT_FAN_LVL_DN:  SetFanLevel(g_fanLevel - 1); break;
+        case ACT_FAN_LVL_UP:  SetFanLevel(g_fanLevel + 1); break;
+        case ACT_FAN_MAX:     SetFanLevel(7); break;
+        case ACT_FAN_APP: {
+            wchar_t exe[MAX_PATH];
+            if (FindTPFanControl(exe, MAX_PATH)) ShellOpen(exe, L"runas", NULL);
+            else ShellOpen(L"https://github.com/Shuzhengz/TPFanCtrl2/releases", NULL, NULL);
+            break;
+        }
+        case ACT_THROTTLE:    OpenThrottleStop(); break;
+        case ACT_TASKBAR:     ToggleTaskbarVisibility(); break;
+        case ACT_VANTAGE_OFF: SetVantageServices(L"Manual", 0); break;
+        case ACT_VANTAGE_ON:  SetVantageServices(L"Automatic", 1); break;
+        case ACT_LOCK:        LockWorkStation(); break;
+        case ACT_SLEEP:       SetSystemPowerState(TRUE, FALSE); break;
+        case ACT_RESTART:     LaunchHidden(L"shutdown.exe", L"/r /t 0 /f"); break;
+        case ACT_POWEROFF:    LaunchHidden(L"shutdown.exe", L"/s /t 0 /f"); break;
+        case ACT_TOOL_TERM:
+            g_toolTermSwitcher = !g_toolTermSwitcher;
+            if (!g_toolTermSwitcher) HideTermSwitcher();
+            break;
+        case ACT_TOOL_START:
+            g_toolStartExpose = !g_toolStartExpose;
+            if (!g_toolStartExpose && g_expVisible && g_expAutoShown) HideExpose();
+            break;
+        case ACT_TOOL_HOTBAR:
+            g_toolHotbar = !g_toolHotbar;
+            if (!g_toolHotbar) g_dwellStart = 0;
+            break;
+        case ACT_TOOL_AUTOPWR:
+            g_toolAutoPower = !g_toolAutoPower;
+            break;
+        case ACT_TOOL_EXT:
+            g_toolExtensions = !g_toolExtensions;
+            if (g_toolExtensions && g_evExtRefresh) SetEvent(g_evExtRefresh);
+            if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+            break;
+    }
+}
+
+static void SaveShellState(void);
+
+static int IsStickyCtrlAction(int act) {
+    return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_EXT) ||
+           (act >= ACT_PWR_SAVER && act <= ACT_PWR_HIGH) ||
+           (act >= ACT_FAN_BIOS && act <= ACT_FAN_MAX);
+}
+
+static void ExecuteCtrlItem(const CtrlItem* item) {
+    if (IsStickyCtrlAction(item->actionId)) {
+        // Update power/fan/tool state in-place so G-Helper active pills refresh live
+        RunControlAction(item->actionId);
+        if (item->actionId >= ACT_TOOL_TERM && item->actionId <= ACT_TOOL_EXT) SaveShellState();
+        InvalidateRect(g_hwndCtrl, NULL, FALSE);
+    } else {
+        HideControl();
+        RunControlAction(item->actionId);
+    }
+}
+
+static void ShowControl(void) {
+    g_ctrlTab = 0;
+    g_ctrlMode = 0; // Start in group-pick mode: 1-6 jumps straight to a group
+    g_ctrlSel = 0;
+    g_ctrlHoverTab = -1;
+    g_ctrlHoverItem = -1;
+    g_ctrlVisible = 1;
+    ResizeControlForPage();
+    ShowWindow(g_hwndCtrl, SW_SHOW);
+    SetForegroundWindow(g_hwndCtrl);
+    SetFocus(g_hwndCtrl);
+}
+
+static void HideControl(void) {
+    if (!g_ctrlVisible) return;
+    g_ctrlVisible = 0;
+    g_ctrlMode = 0;
+    g_ctrlHoverTab = -1;
+    g_ctrlHoverItem = -1;
+    ShowWindow(g_hwndCtrl, SW_HIDE);
+    TrimWorkingSet();
+}
+
+static void ToggleControl(void) {
+    if (g_ctrlVisible) HideControl();
+    else ShowControl();
+}
+
+static HICON CreateTrayIcon(void) {
+    int sz = 16;
+    BITMAPV5HEADER bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = sz;
+    bi.bV5Height = -sz; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    DWORD* bits = NULL;
+    HDC hdc = GetDC(NULL);
+    HBITMAP hColor = CreateDIBSection(hdc, (BITMAPINFO*)&bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0);
+    ReleaseDC(NULL, hdc);
+    if (!hColor || !bits) return LoadIconW(NULL, IDI_APPLICATION);
+
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            float dx = (float)x - 7.5f;
+            float dy = (float)y - 7.5f;
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= 4.0f) {
+                bits[y * sz + x] = 0xFF7DCFFF; // cyan dot
+            } else if (d2 <= 30.25f) {
+                bits[y * sz + x] = 0xFF1A1B26; // bg fill
+            } else if (d2 <= 56.25f) {
+                bits[y * sz + x] = 0xFF7AA2F7; // accent ring
+            } else {
+                bits[y * sz + x] = 0x00000000;
+            }
+        }
+    }
+    HBITMAP hMask = CreateBitmap(sz, sz, 1, 1, NULL);
+    ICONINFO ii = { TRUE, 0, 0, hMask, hColor };
+    HICON hi = CreateIconIndirect(&ii);
+    DeleteObject(hMask);
+    DeleteObject(hColor);
+    return hi;
+}
+
+static void AddTrayIcon(HWND owner) {
+    if (g_trayAdded) return;
+    g_trayIcon = CreateTrayIcon();
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = owner;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = g_trayIcon;
+    lstrcpynW(nid.szTip, L"T480s Control (click or Win+Shift+O)", 128);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+    g_trayAdded = 1;
+}
+
+static void RemoveTrayIcon(HWND owner) {
+    if (!g_trayAdded) return;
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = owner;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (g_trayIcon) { DestroyIcon(g_trayIcon); g_trayIcon = NULL; }
+    g_trayAdded = 0;
+}
+
+static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_ctrlVisible) HideControl();
+            return 0;
+
+        case WM_KEYDOWN: {
+            const CtrlPage* pg = &g_pages[g_ctrlTab];
+            if (wp == VK_ESCAPE) {
+                if (g_ctrlMode == 1) {
+                    // Step back from item-pick mode to group-pick mode
+                    g_ctrlMode = 0;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                } else {
+                    HideControl();
+                }
+                return 0;
+            }
+            if (wp == VK_TAB) {
+                int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (g_ctrlMode == 0) {
+                    g_ctrlTab = (g_ctrlTab + (shift ? CTRL_TAB_COUNT - 1 : 1)) % CTRL_TAB_COUNT;
+                    g_ctrlSel = 0;
+                    ResizeControlForPage();
+                } else {
+                    g_ctrlMode = 0;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+            if (wp == VK_LEFT || wp == VK_RIGHT) {
+                int dir = (wp == VK_RIGHT) ? 1 : -1;
+                g_ctrlTab = (g_ctrlTab + dir + CTRL_TAB_COUNT) % CTRL_TAB_COUNT;
+                g_ctrlSel = 0;
+                ResizeControlForPage();
+                return 0;
+            }
+            if (wp == VK_DOWN) {
+                if (g_ctrlMode == 0) {
+                    g_ctrlMode = 1;
+                    g_ctrlSel = 0;
+                } else {
+                    g_ctrlSel = (g_ctrlSel + 1) % pg->count;
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_UP) {
+                if (g_ctrlMode == 1) {
+                    g_ctrlSel = (g_ctrlSel - 1 + pg->count) % pg->count;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+            if (wp == VK_RETURN || wp == VK_SPACE) {
+                if (g_ctrlMode == 0) {
+                    g_ctrlMode = 1;
+                    g_ctrlSel = 0;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                } else {
+                    ExecuteCtrlItem(&pg->items[g_ctrlSel]);
+                }
+                return 0;
+            }
+            int digit = 0;
+            if (wp >= '1' && wp <= '9') digit = (int)(wp - '0');
+            else if (wp >= VK_NUMPAD1 && wp <= VK_NUMPAD9) digit = (int)(wp - VK_NUMPAD0);
+            if (digit > 0) {
+                if (g_ctrlMode == 0) {
+                    if (digit <= CTRL_TAB_COUNT) {
+                        g_ctrlTab = digit - 1;
+                        g_ctrlSel = 0;
+                        g_ctrlMode = 1; // Jump into item-pick mode immediately!
+                        ResizeControlForPage();
+                    }
+                } else {
+                    if (digit <= pg->count) {
+                        g_ctrlSel = digit - 1;
+                        ExecuteCtrlItem(&pg->items[digit - 1]);
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            const CtrlPage* pg = &g_pages[g_ctrlTab];
+            int newHTab = -1, newHItem = -1;
+            for (int t = 0; t < CTRL_TAB_COUNT; t++) {
+                if (PtInRect(&g_ctrlTabRects[t], pt)) { newHTab = t; break; }
+            }
+            if (newHTab < 0) {
+                for (int i = 0; i < pg->count; i++) {
+                    if (PtInRect(&g_ctrlItemRects[i], pt)) { newHItem = i; break; }
+                }
+            }
+            if (newHTab != g_ctrlHoverTab || newHItem != g_ctrlHoverItem) {
+                g_ctrlHoverTab = newHTab;
+                g_ctrlHoverItem = newHItem;
+                if (newHItem >= 0) g_ctrlSel = newHItem;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            SetCursor(LoadCursorW(NULL, (newHTab >= 0 || newHItem >= 0) ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            const CtrlPage* pg = &g_pages[g_ctrlTab];
+            for (int t = 0; t < CTRL_TAB_COUNT; t++) {
+                if (PtInRect(&g_ctrlTabRects[t], pt)) {
+                    g_ctrlTab = t;
+                    g_ctrlSel = 0;
+                    g_ctrlMode = 1;
+                    ResizeControlForPage();
+                    return 0;
+                }
+            }
+            for (int i = 0; i < pg->count; i++) {
+                if (PtInRect(&g_ctrlItemRects[i], pt)) {
+                    g_ctrlMode = 1;
+                    g_ctrlSel = i;
+                    ExecuteCtrlItem(&pg->items[i]);
+                    return 0;
+                }
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HDC hdc = CreateCompatibleDC(hdcOut);
+            HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+            HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+            FillRect(hdc, &rc, g_brBg);
+            int padX = Px(12);
+
+            // ---- Top Header + Live Status Strip ----
+            int headH = Px(44);
+            RECT titleRc = { padX, Px(8), Px(156), headH - Px(6) };
+            DrawTextCell(hdc, g_fontHead, L"T480s Control", &titleRc, COL_ACCENT, DT_LEFT);
+
+            // Mode badge pill ("GROUPS" vs "ITEMS")
+            RECT modeRc = { Px(156), Px(13), Px(218), headH - Px(11) };
+            if (g_ctrlMode == 0) {
+                FillRoundBox(hdc, &modeRc, Px(6), COL_CYAN, COL_CYAN, 0);
+                DrawTextCell(hdc, g_fontSub, L"1-6 GROUP", &modeRc, COL_BG, DT_CENTER);
+            } else {
+                FillRoundBox(hdc, &modeRc, Px(6), COL_CARD, COL_ACCENT, Px(1));
+                DrawTextCell(hdc, g_fontSub, L"1-9 ITEM", &modeRc, COL_CYAN, DT_CENTER);
+            }
+
+            // Right live status summary chips: Fan | Plan | AC/BAT %
+            wchar_t fanLbl[24];
+            GetCtrlFanShortLabel(fanLbl, 24);
+            wchar_t pwrLbl[32];
+            wsprintfW(pwrLbl, L"%s %d%%%s", g_ctrlOnAc ? L"AC" : L"BAT", g_ctrlBatPct, g_ctrlBatCharging ? L"+" : L"");
+
+            int rx = w - padX;
+            int chipY = Px(12), chipH = Px(20);
+            int pwW = MeasureTextW(hdc, g_fontSub, pwrLbl) + Px(14);
+            RECT pwrChip = { rx - pwW, chipY, rx, chipY + chipH };
+            COLORREF pwrCol = (g_ctrlBatPct <= 15 && !g_ctrlOnAc) ? COL_CRIT : (g_ctrlOnAc ? COL_CYAN : COL_FG);
+            FillRoundBox(hdc, &pwrChip, Px(6), COL_CARD, COL_BORDER, Px(1));
+            DrawTextCell(hdc, g_fontSub, pwrLbl, &pwrChip, pwrCol, DT_CENTER);
+            rx = pwrChip.left - Px(6);
+
+            const wchar_t* schLbl = GetCtrlPowerShortLabel();
+            int scW = MeasureTextW(hdc, g_fontSub, schLbl) + Px(14);
+            RECT schChip = { rx - scW, chipY, rx, chipY + chipH };
+            FillRoundBox(hdc, &schChip, Px(6), COL_CARD, COL_BORDER, Px(1));
+            DrawTextCell(hdc, g_fontSub, schLbl, &schChip, COL_ACCENT, DT_CENTER);
+            rx = schChip.left - Px(6);
+
+            int fnW = MeasureTextW(hdc, g_fontSub, fanLbl) + Px(14);
+            RECT fnChip = { rx - fnW, chipY, rx, chipY + chipH };
+            FillRoundBox(hdc, &fnChip, Px(6), COL_CARD, COL_BORDER, Px(1));
+            DrawTextCell(hdc, g_fontSub, fanLbl, &fnChip, COL_TITLE, DT_CENTER);
+
+            // ---- Big Numbered Group Tabs (1..6) ----
+            int tabY = headH;
+            int tabH = Px(52);
+            int tabGap = Px(6);
+            int availW = w - padX * 2 - tabGap * (CTRL_TAB_COUNT - 1);
+            int tabW = availW / CTRL_TAB_COUNT;
+            int tx = padX;
+
+            for (int t = 0; t < CTRL_TAB_COUNT; t++) {
+                int tw = (t == CTRL_TAB_COUNT - 1) ? (w - padX - tx) : tabW;
+                RECT tr = { tx, tabY, tx + tw, tabY + tabH };
+                g_ctrlTabRects[t] = tr;
+
+                int isAct = (t == g_ctrlTab);
+                int isHov = (t == g_ctrlHoverTab);
+                COLORREF bgCol = isAct ? COL_SEL : (isHov ? COL_HOVER : COL_CARD);
+                COLORREF bdCol = isAct ? (g_ctrlMode == 0 ? COL_CYAN : COL_ACCENT) : COL_BORDER;
+                FillRoundBox(hdc, &tr, Px(8), bgCol, bdCol, Px(1));
+
+                // Number badge at top-center of each tab card
+                int bSz = Px(18);
+                int bx = tr.left + (tw - bSz) / 2;
+                int by = tr.top + Px(6);
+                RECT br = { bx, by, bx + bSz, by + bSz };
+                if (g_ctrlMode == 0) {
+                    // Armed: bright solid pill badge so 1-6 immediately pops out
+                    COLORREF badgeFill = isAct ? COL_CYAN : COL_ACCENT;
+                    FillRoundBox(hdc, &br, Px(6), badgeFill, badgeFill, 0);
+                    DrawTextCell(hdc, g_fontRowBold, g_pages[t].key, &br, COL_BG, DT_CENTER);
+                } else {
+                    // Disarmed: subtle badge while item level is armed
+                    COLORREF badgeFill = isAct ? COL_CARD : COL_BG;
+                    COLORREF badgeText = isAct ? COL_ACCENT : COL_MUTED;
+                    FillRoundBox(hdc, &br, Px(6), badgeFill, isAct ? COL_ACCENT : COL_BORDER, Px(1));
+                    DrawTextCell(hdc, g_fontSub, g_pages[t].key, &br, badgeText, DT_CENTER);
+                }
+
+                // Tab short label below badge
+                RECT lr = { tr.left + Px(2), tr.top + Px(26), tr.right - Px(2), tr.bottom - Px(5) };
+                COLORREF lCol = isAct ? RGB(255, 255, 255) : (isHov ? COL_FG : COL_MUTED2);
+                DrawTextCell(hdc, isAct ? g_fontRowBold : g_fontRow, g_pages[t].shortName, &lr, lCol, DT_CENTER);
+
+                // Active bottom accent underline
+                if (isAct) {
+                    RECT ul = { tr.left + Px(8), tr.bottom - Px(3), tr.right - Px(8), tr.bottom };
+                    HBRUSH ub = CreateSolidBrush(g_ctrlMode == 0 ? COL_CYAN : COL_ACCENT);
+                    FillRect(hdc, &ul, ub);
+                    DeleteObject(ub);
+                }
+
+                tx += tw + tabGap;
+            }
+
+            // ---- Main Content Card ----
+            const CtrlPage* pg = &g_pages[g_ctrlTab];
+            int cardTop = tabY + tabH + Px(10);
+            int stripH = (g_ctrlTab == 0 || g_ctrlTab == 1) ? Px(38) : 0;
+            int cardPad = Px(10);
+            int rowH = Px(34);
+            int rowStep = Px(38);
+            int cardBot = cardTop + cardPad + stripH + pg->count * rowStep + cardPad;
+            RECT cardRc = { padX, cardTop, w - padX, cardBot };
+            FillRoundBox(hdc, &cardRc, Px(8), COL_CARD, COL_BORDER, Px(1));
+
+            int y = cardTop + cardPad;
+
+            // Optional G-Helper quick summary strip on Power / Fans tabs
+            if (g_ctrlTab == 0) {
+                RECT sr = { cardRc.left + Px(10), y, cardRc.right - Px(10), y + Px(30) };
+                FillRoundBox(hdc, &sr, Px(6), COL_BG, COL_BORDER, Px(1));
+                wchar_t sum[128];
+                wsprintfW(sum, L"%s Power  \u00B7  Battery %d%%%s  \u00B7  Active Plan: %s",
+                    g_ctrlOnAc ? L"AC" : L"Battery",
+                    g_ctrlBatPct,
+                    g_ctrlBatCharging ? L" (charging)" : L"",
+                    GetCtrlPowerShortLabel());
+                RECT sText = { sr.left + Px(10), sr.top, sr.right - Px(10), sr.bottom };
+                DrawTextCell(hdc, g_fontSub, sum, &sText, COL_TITLE, DT_LEFT);
+                y += stripH;
+            } else if (g_ctrlTab == 1) {
+                RECT sr = { cardRc.left + Px(10), y, cardRc.right - Px(10), y + Px(30) };
+                FillRoundBox(hdc, &sr, Px(6), COL_BG, COL_BORDER, Px(1));
+                wchar_t sum[128];
+                wsprintfW(sum, L"TPFanCtrl2 Mode: %s  \u00B7  Manual Level: %d / 7", fanLbl, g_fanLevel);
+                RECT sText = { sr.left + Px(10), sr.top, sr.right - Px(10), sr.bottom };
+                DrawTextCell(hdc, g_fontSub, sum, &sText, COL_TITLE, DT_LEFT);
+                y += stripH;
+            }
+
+            // Item rows inside card
+            for (int i = 0; i < pg->count; i++) {
+                RECT rr = { cardRc.left + Px(8), y, cardRc.right - Px(8), y + rowH };
+                g_ctrlItemRects[i] = rr;
+
+                int isSel = (g_ctrlMode == 1 && i == g_ctrlSel) || (i == g_ctrlHoverItem);
+                if (isSel) {
+                    FillRoundBox(hdc, &rr, Px(6), COL_HOVER, g_ctrlMode == 1 ? COL_ACCENT : COL_BORDER, Px(1));
+                } else {
+                    FillRoundBox(hdc, &rr, Px(6), COL_BG, COL_BG, 0);
+                }
+
+                // Item number badge (bright when item-pick mode is active!)
+                int kbSz = Px(20);
+                RECT kr = { rr.left + Px(8), y + (rowH - kbSz) / 2, rr.left + Px(8) + kbSz, y + (rowH - kbSz) / 2 + kbSz };
+                if (g_ctrlMode == 1) {
+                    COLORREF kbFill = isSel ? COL_CYAN : COL_ACCENT;
+                    FillRoundBox(hdc, &kr, Px(5), kbFill, kbFill, 0);
+                    DrawTextCell(hdc, g_fontRowBold, pg->items[i].key, &kr, COL_BG, DT_CENTER);
+                } else {
+                    FillRoundBox(hdc, &kr, Px(5), COL_CARD, COL_BORDER, Px(1));
+                    DrawTextCell(hdc, g_fontSub, pg->items[i].key, &kr, COL_MUTED2, DT_CENTER);
+                }
+
+                // Item label
+                int hintW = Px(110);
+                RECT lr = { kr.right + Px(10), y, rr.right - hintW - Px(10), y + rowH };
+                DrawTextCell(hdc, isSel ? g_fontRowBold : g_fontRow, pg->items[i].label, &lr,
+                    isSel ? RGB(255, 255, 255) : COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+
+                // Right status/hint pill
+                int act = pg->items[i].actionId;
+                RECT hnr = { rr.right - hintW - Px(10), y, rr.right - Px(10), y + rowH };
+                if (g_ctrlTab == 5) {
+                    int on = 0;
+                    switch (act) {
+                        case ACT_TOOL_TERM:    on = g_toolTermSwitcher; break;
+                        case ACT_TOOL_START:   on = g_toolStartExpose; break;
+                        case ACT_TOOL_HOTBAR:  on = g_toolHotbar; break;
+                        case ACT_TOOL_AUTOPWR: on = g_toolAutoPower; break;
+                        case ACT_TOOL_EXT:     on = g_toolExtensions; break;
+                    }
+                    int pw = Px(46);
+                    RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
+                    FillRoundBox(hdc, &pill, Px(5), on ? COL_SEL : COL_CARD, on ? COL_CYAN : COL_BORDER, Px(1));
+                    DrawTextCell(hdc, g_fontSub, on ? L"ON" : L"OFF", &pill, on ? COL_CYAN : COL_MUTED, DT_CENTER);
+                } else {
+                    int isActive = 0;
+                    if (act == ACT_PWR_SAVER && g_ctrlPowerScheme == 0) isActive = 1;
+                    else if (act == ACT_PWR_BAL && g_ctrlPowerScheme == 1) isActive = 1;
+                    else if (act == ACT_PWR_HIGH && g_ctrlPowerScheme == 2) isActive = 1;
+                    else if (act == ACT_FAN_BIOS && g_ctrlFanMode == 0) isActive = 1;
+                    else if (act == ACT_FAN_AUTO && g_ctrlFanMode == 1) isActive = 1;
+                    else if (act == ACT_FAN_QUIET && g_ctrlFanMode == 2) isActive = 1;
+                    else if (act == ACT_FAN_COOL && g_ctrlFanMode == 3) isActive = 1;
+                    else if (act == ACT_FAN_MAX && g_ctrlFanMode == 5) isActive = 1;
+
+                    if (isActive) {
+                        int pw = Px(60);
+                        RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
+                        FillRoundBox(hdc, &pill, Px(5), COL_SEL, COL_CYAN, Px(1));
+                        DrawTextCell(hdc, g_fontSub, L"ACTIVE", &pill, COL_CYAN, DT_CENTER);
+                    } else {
+                        DrawTextCell(hdc, g_fontSub, pg->items[i].hint, &hnr, isSel ? COL_TITLE : COL_MUTED2, DT_RIGHT);
+                    }
+                }
+
+                y += rowStep;
+            }
+
+            // ---- Footer Hint Bar ----
+            wchar_t foot[128];
+            if (g_ctrlMode == 0) {
+                lstrcpynW(foot, L"1-6 Group  \u00B7  \u2190\u2192 Move  \u00B7  Enter Items  \u00B7  Esc Close", 128);
+            } else {
+                wsprintfW(foot, L"1-%d Action  \u00B7  \u2191\u2193 Enter  \u00B7  Tab Groups  \u00B7  Esc Back", pg->count);
+            }
+            RECT fr = { padX + Px(2), cardBot + Px(4), w - Px(110), h - Px(6) };
+            DrawTextCell(hdc, g_fontSub, foot, &fr, COL_MUTED2, DT_LEFT);
+
+            RECT scRc = { w - Px(108), cardBot + Px(4), w - padX - Px(2), h - Px(6) };
+            DrawTextCell(hdc, g_fontSub, L"Win+Shift+O", &scRc, COL_MUTED, DT_RIGHT);
+
+            // Outer border
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+            Rectangle(hdc, 0, 0, w, h);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+
+            BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Expose Overlay ----------------
+static HICON GetCachedProcIcon(DWORD pid, const wchar_t* procName) {
+    for (int i = 0; i < g_iconCacheCount; i++) {
+        if (_wcsicmp(g_iconCache[i].procName, procName) == 0)
+            return g_iconCache[i].hIcon;
+    }
+    HICON hIcon = NULL;
+    if (pid != 0) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            wchar_t path[MAX_PATH];
+            DWORD sz = MAX_PATH;
+            if (QueryFullProcessImageNameW(hp, 0, path, &sz)) {
+                SHFILEINFOW sfi;
+                ZeroMemory(&sfi, sizeof(sfi));
+                if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
+                    hIcon = sfi.hIcon;
+                }
+            }
+            CloseHandle(hp);
+        }
+    }
+    if (g_iconCacheCount < 128) {
+        lstrcpynW(g_iconCache[g_iconCacheCount].procName, procName, 64);
+        g_iconCache[g_iconCacheCount].hIcon = hIcon;
+        g_iconCacheCount++;
+    }
+    return hIcon;
+}
+
+static BOOL CALLBACK EnumWinsFallbackCb(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (g_allWinCount >= MAX_WINS) return FALSE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    wchar_t title[256];
+    if (GetWindowTextW(hwnd, title, 256) <= 0) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() || pid == 0) return TRUE;
+
+    wchar_t pname[64] = L"app";
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hp) {
+        wchar_t path[MAX_PATH];
+        DWORD sz = MAX_PATH;
+        if (QueryFullProcessImageNameW(hp, 0, path, &sz)) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            base = base ? base + 1 : path;
+            lstrcpynW(pname, base, 64);
+            wchar_t* dot = wcsrchr(pname, L'.');
+            if (dot && _wcsicmp(dot, L".exe") == 0) *dot = L'\0';
+        }
+        CloseHandle(hp);
+    }
+    if (_wcsicmp(pname, L"zebar") == 0 ||
+        _wcsicmp(pname, L"glazewm") == 0 ||
+        _wcsicmp(pname, L"TextInputHost") == 0) return TRUE;
+
+    WinItem* it = &g_allWins[g_allWinCount++];
+    ZeroMemory(it, sizeof(WinItem));
+    it->hwnd = hwnd;
+    it->pid = pid;
+    lstrcpynW(it->procName, pname, 64);
+    lstrcpynW(it->title, title, 256);
+    it->hIcon = GetCachedProcIcon(pid, pname);
+    return TRUE;
+}
+
+static int CmpWinItem(const void* a, const void* b) {
+    return _wcsicmp(((const WinItem*)a)->procName, ((const WinItem*)b)->procName);
+}
+
+static void ApplyExposeFilter(void) {
+    wchar_t q[128] = L"";
+    GetWindowTextW(g_hwndExpFilter, q, 128);
+    int qlen = lstrlenW(q);
+    _wcslwr_s(q, 128);
+
+    if (g_expMode == 1) {
+        // Full-screen multi-workspace Expose filter
+        g_filtGroupCount = 0;
+        for (int g = 0; g < g_wsGroupCount && g_filtGroupCount < MAX_WS; g++) {
+            WorkspaceGroup* src = &g_wsGroups[g];
+            wchar_t wsl[32];
+            lstrcpynW(wsl, src->name, 32);
+            _wcslwr_s(wsl, 32);
+            int wsMatches = (qlen == 0) || (wcsstr(wsl, q) != NULL);
+
+            WorkspaceGroup dst;
+            ZeroMemory(&dst, sizeof(dst));
+            lstrcpynW(dst.name, src->name, 32);
+            dst.hasFocus = src->hasFocus;
+            dst.isDisplayed = src->isDisplayed;
+
+            for (int i = 0; i < src->winCount && dst.winCount < MAX_WS_WINS; i++) {
+                WinItem* w = &src->wins[i];
+                int match = wsMatches;
+                if (!match) {
+                    wchar_t tl[256], pl[64];
+                    lstrcpynW(tl, w->title, 256);
+                    lstrcpynW(pl, w->procName, 64);
+                    _wcslwr_s(tl, 256);
+                    _wcslwr_s(pl, 64);
+                    if (wcsstr(tl, q) || wcsstr(pl, q)) match = 1;
+                }
+                if (match) dst.wins[dst.winCount++] = *w;
+            }
+
+            if (qlen == 0 || dst.winCount > 0 || (wsMatches && src->winCount > 0)) {
+                g_filtGroups[g_filtGroupCount++] = dst;
+            }
+        }
+
+        // Clamp selection cleanly
+        if (g_filtGroupCount == 0) {
+            g_expSelWs = 0;
+            g_expSelWin = 0;
+        } else {
+            if (g_expSelWs < 0) g_expSelWs = 0;
+            if (g_expSelWs >= g_filtGroupCount) g_expSelWs = g_filtGroupCount - 1;
+            // Prefer a workspace that has at least 1 window when filtering
+            if (g_filtGroups[g_expSelWs].winCount == 0) {
+                for (int g = 0; g < g_filtGroupCount; g++) {
+                    if (g_filtGroups[g].winCount > 0) {
+                        g_expSelWs = g;
+                        break;
+                    }
+                }
+            }
+            if (g_expSelWin < 0) g_expSelWin = 0;
+            if (g_expSelWin >= g_filtGroups[g_expSelWs].winCount) {
+                g_expSelWin = g_filtGroups[g_expSelWs].winCount > 0 ? g_filtGroups[g_expSelWs].winCount - 1 : 0;
+            }
+        }
+        InvalidateRect(g_hwndExpose, NULL, FALSE);
+        return;
+    }
+
+    // Compact right-side Start Menu list mode
+    g_filtWinCount = 0;
+    SendMessageW(g_hwndExpList, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_hwndExpList, LB_RESETCONTENT, 0, 0);
+
+    // First collect matching windows (already sorted by procName via CmpWinItem)
+    WinItem matched[MAX_WINS];
+    int matchCnt = 0;
+    for (int i = 0; i < g_allWinCount && matchCnt < MAX_WINS; i++) {
+        int match = (qlen == 0);
+        if (!match) {
+            wchar_t tl[256], pl[64], wl[32];
+            lstrcpynW(tl, g_allWins[i].title, 256);
+            lstrcpynW(pl, g_allWins[i].procName, 64);
+            lstrcpynW(wl, g_allWins[i].wsName, 32);
+            _wcslwr_s(tl, 256);
+            _wcslwr_s(pl, 64);
+            _wcslwr_s(wl, 32);
+            if (wcsstr(tl, q) || wcsstr(pl, q) || wcsstr(wl, q)) match = 1;
+        }
+        if (match) matched[matchCnt++] = g_allWins[i];
+    }
+
+    if (!g_expCompactGroup) {
+        // Flat list
+        for (int i = 0; i < matchCnt && g_filtWinCount < MAX_WINS; i++) {
+            g_filtWins[g_filtWinCount] = matched[i];
+            g_filtMeta[g_filtWinCount].rowType = 0;
+            g_filtMeta[g_filtWinCount].groupCount = 1;
+            g_filtMeta[g_filtWinCount].isExpanded = 0;
+            SendMessageW(g_hwndExpList, LB_ADDSTRING, 0, (LPARAM)matched[i].title);
+            g_filtWinCount++;
+        }
+    } else {
+        // Grouped by processName with inline expand/collapse
+        int i = 0;
+        while (i < matchCnt && g_filtWinCount < MAX_WINS) {
+            int j = i + 1;
+            while (j < matchCnt && _wcsicmp(matched[j].procName, matched[i].procName) == 0) j++;
+            int cnt = j - i;
+            if (cnt == 1) {
+                g_filtWins[g_filtWinCount] = matched[i];
+                g_filtMeta[g_filtWinCount].rowType = 0;
+                g_filtMeta[g_filtWinCount].groupCount = 1;
+                g_filtMeta[g_filtWinCount].isExpanded = 0;
+                SendMessageW(g_hwndExpList, LB_ADDSTRING, 0, (LPARAM)matched[i].title);
+                g_filtWinCount++;
+            } else {
+                int exp = 0;
+                for (int e = 0; e < g_expExpandedCount; e++) {
+                    if (_wcsicmp(g_expExpandedProcs[e], matched[i].procName) == 0) { exp = 1; break; }
+                }
+                g_filtWins[g_filtWinCount] = matched[i];
+                g_filtMeta[g_filtWinCount].rowType = 1;
+                g_filtMeta[g_filtWinCount].groupCount = cnt;
+                g_filtMeta[g_filtWinCount].isExpanded = exp;
+                SendMessageW(g_hwndExpList, LB_ADDSTRING, 0, (LPARAM)matched[i].procName);
+                g_filtWinCount++;
+
+                if (exp) {
+                    for (int k = i; k < j && g_filtWinCount < MAX_WINS; k++) {
+                        g_filtWins[g_filtWinCount] = matched[k];
+                        g_filtMeta[g_filtWinCount].rowType = 2;
+                        g_filtMeta[g_filtWinCount].groupCount = cnt;
+                        g_filtMeta[g_filtWinCount].isExpanded = 1;
+                        SendMessageW(g_hwndExpList, LB_ADDSTRING, 0, (LPARAM)matched[k].title);
+                        g_filtWinCount++;
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+    SendMessageW(g_hwndExpList, WM_SETREDRAW, TRUE, 0);
+    if (g_filtWinCount > 0) {
+        if (g_expSel < 0 || g_expSel >= g_filtWinCount) g_expSel = 0;
+        SendMessageW(g_hwndExpList, LB_SETCURSEL, g_expSel, 0);
+    }
+    InvalidateRect(g_hwndExpList, NULL, TRUE);
+}
+
+static void ToggleExpandedGroup(const wchar_t* procName) {
+    for (int i = 0; i < g_expExpandedCount; i++) {
+        if (_wcsicmp(g_expExpandedProcs[i], procName) == 0) {
+            for (int j = i; j < g_expExpandedCount - 1; j++) {
+                lstrcpynW(g_expExpandedProcs[j], g_expExpandedProcs[j + 1], 64);
+            }
+            g_expExpandedCount--;
+            return;
+        }
+    }
+    if (g_expExpandedCount < 16) {
+        lstrcpynW(g_expExpandedProcs[g_expExpandedCount++], procName, 64);
+    }
+}
+
+static void LoadShellState(void) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\OmarchyShell", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD val = 0, sz = sizeof(val), type = 0;
+        if (RegQueryValueExW(hk, L"CompactAllDesktops", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_expCompactAll = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"CompactGroupApps", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_expCompactGroup = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"ToolTermSwitcher", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_toolTermSwitcher = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"ToolStartExpose", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_toolStartExpose = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"ToolHotbar", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_toolHotbar = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"ToolAutoPower", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_toolAutoPower = val ? 1 : 0;
+        sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"ToolExtensions", NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_toolExtensions = val ? 1 : 0;
+        RegCloseKey(hk);
+    }
+}
+
+static void SaveShellState(void) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\OmarchyShell", 0, NULL, 0, KEY_WRITE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD vAll = g_expCompactAll ? 1 : 0;
+        DWORD vGrp = g_expCompactGroup ? 1 : 0;
+        DWORD vTerm = g_toolTermSwitcher ? 1 : 0;
+        DWORD vStart = g_toolStartExpose ? 1 : 0;
+        DWORD vHot = g_toolHotbar ? 1 : 0;
+        DWORD vPwr = g_toolAutoPower ? 1 : 0;
+        DWORD vExt = g_toolExtensions ? 1 : 0;
+        RegSetValueExW(hk, L"CompactAllDesktops", 0, REG_DWORD, (const BYTE*)&vAll, sizeof(vAll));
+        RegSetValueExW(hk, L"CompactGroupApps", 0, REG_DWORD, (const BYTE*)&vGrp, sizeof(vGrp));
+        RegSetValueExW(hk, L"ToolTermSwitcher", 0, REG_DWORD, (const BYTE*)&vTerm, sizeof(vTerm));
+        RegSetValueExW(hk, L"ToolStartExpose", 0, REG_DWORD, (const BYTE*)&vStart, sizeof(vStart));
+        RegSetValueExW(hk, L"ToolHotbar", 0, REG_DWORD, (const BYTE*)&vHot, sizeof(vHot));
+        RegSetValueExW(hk, L"ToolAutoPower", 0, REG_DWORD, (const BYTE*)&vPwr, sizeof(vPwr));
+        RegSetValueExW(hk, L"ToolExtensions", 0, REG_DWORD, (const BYTE*)&vExt, sizeof(vExt));
+        RegCloseKey(hk);
+    }
+}
+
+static void LoadExposeWindowsFromCache(void) {
+    g_allWinCount = 0;
+    EnterCriticalSection(&g_expLock);
+    for (int g = 0; g < g_wsGroupCount; g++) {
+        for (int i = 0; i < g_wsGroups[g].winCount; i++) {
+            g_wsGroups[g].wins[i].hIcon = GetCachedProcIcon(g_wsGroups[g].wins[i].pid, g_wsGroups[g].wins[i].procName);
+        }
+    }
+    if (g_expMode == 0 && !g_expCompactAll) {
+        // Per-desktop mode: only include windows from focused/displayed workspace(s)
+        for (int g = 0; g < g_wsGroupCount; g++) {
+            if (!g_wsGroups[g].hasFocus && !g_wsGroups[g].isDisplayed) continue;
+            for (int i = 0; i < g_wsGroups[g].winCount && g_allWinCount < MAX_WINS; i++) {
+                g_allWins[g_allWinCount++] = g_wsGroups[g].wins[i];
+            }
+        }
+    } else {
+        for (int i = 0; i < g_wsWinCount && g_allWinCount < MAX_WINS; i++) {
+            WinItem it = g_wsWins[i];
+            it.hIcon = GetCachedProcIcon(it.pid, it.procName);
+            g_allWins[g_allWinCount++] = it;
+        }
+    }
+    LeaveCriticalSection(&g_expLock);
+
+    if (g_allWinCount == 0 && g_expMode == 0 && g_expCompactAll) {
+        EnumWindows(EnumWinsFallbackCb, 0);
+    }
+    qsort(g_allWins, g_allWinCount, sizeof(WinItem), CmpWinItem);
+    ApplyExposeFilter();
+}
+
+static void LayoutExpose(void) {
+    RECT rc; GetClientRect(g_hwndExpose, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (g_expMode == 1) {
+        // Full-screen multi-workspace Expose: centered search bar in header, hide listbox
+        int fw = Px(380);
+        if (fw > w - Px(400)) fw = w - Px(400);
+        if (fw < Px(200)) fw = Px(200);
+        int fx = (w - fw) / 2;
+        int fy = Px(14);
+        SetWindowPos(g_hwndExpFilter, NULL, fx, fy, fw, Px(30), SWP_NOZORDER);
+        ShowWindow(g_hwndExpList, SW_HIDE);
+    } else {
+        // Compact right-side panel for Start Menu
+        int pad = Px(16);
+        SetWindowPos(g_hwndExpFilter, NULL, pad, Px(38), w - pad * 2, Px(28), SWP_NOZORDER);
+        SetWindowPos(g_hwndExpList, NULL, pad, Px(74), w - pad * 2, h - Px(110), SWP_NOZORDER);
+        ShowWindow(g_hwndExpList, SW_SHOW);
+    }
+}
+
+static void PositionExposeOnRight(void) {
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int waW = wa.right - wa.left;
+    int waH = wa.bottom - wa.top;
+    int taskbarReserve = Px(56);
+    int availH = waH - taskbarReserve - Px(16);
+    if (availH < Px(260)) availH = Px(260);
+    int w = waW / 2 - Px(24);
+    if (w < Px(360)) w = Px(360);
+    if (w > Px(520)) w = Px(520);
+    int h = availH < Px(600) ? availH : Px(600);
+    int x = wa.right - w - Px(12);
+    int y = wa.top + Px(8) + ((availH - h) > 0 ? (availH - h) / 2 : 0);
+    SetWindowPos(g_hwndExpose, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    LayoutExpose();
+}
+
+static void PositionExposeFullscreen(void) {
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.left;
+    int y = wa.top;
+    int w = wa.right - wa.left;
+    int h = wa.bottom - wa.top;
+    SetWindowPos(g_hwndExpose, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    LayoutExpose();
+}
+
+static void FocusWinItem(const WinItem* it) {
+    if (!it) return;
+    HideExpose();
+    if (it->wsName[0]) {
+        char wsUtf8[64], cmd[128];
+        WideCharToMultiByte(CP_UTF8, 0, it->wsName, -1, wsUtf8, sizeof(wsUtf8), NULL, NULL);
+        snprintf(cmd, sizeof(cmd), "command focus --workspace %s", wsUtf8);
+        WsSendText(cmd);
+    }
+    if (it->id[0]) {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "command --id %s focus", it->id);
+        WsSendText(cmd);
+    }
+    if (it->hwnd && IsWindow(it->hwnd)) {
+        if (IsIconic(it->hwnd)) ShowWindow(it->hwnd, SW_RESTORE);
+        SetForegroundWindow(it->hwnd);
+    }
+}
+
+static void FocusSelectedExpose(void) {
+    if (g_expMode == 1) {
+        if (g_expSelWs < 0 || g_expSelWs >= g_filtGroupCount) return;
+        WorkspaceGroup* grp = &g_filtGroups[g_expSelWs];
+        if (g_expSelWin < 0 || g_expSelWin >= grp->winCount) {
+            // Empty workspace card selected: just switch to that workspace
+            if (grp->name[0]) {
+                char wsUtf8[64], cmd[128];
+                WideCharToMultiByte(CP_UTF8, 0, grp->name, -1, wsUtf8, sizeof(wsUtf8), NULL, NULL);
+                HideExpose();
+                snprintf(cmd, sizeof(cmd), "command focus --workspace %s", wsUtf8);
+                WsSendText(cmd);
+            }
+            return;
+        }
+        WinItem copy = grp->wins[g_expSelWin];
+        FocusWinItem(&copy);
+        return;
+    }
+    int idx = (int)SendMessageW(g_hwndExpList, LB_GETCURSEL, 0, 0);
+    if (idx < 0 || idx >= g_filtWinCount) return;
+    if (g_filtMeta[idx].rowType == 1) {
+        // Group header: expand/collapse inline instead of closing panel
+        g_expSel = idx;
+        ToggleExpandedGroup(g_filtWins[idx].procName);
+        ApplyExposeFilter();
+        return;
+    }
+    WinItem it = g_filtWins[idx];
+    FocusWinItem(&it);
+}
+
+static void CloseSelectedExpose(void) {
+    if (g_expMode == 1) {
+        if (g_expSelWs < 0 || g_expSelWs >= g_filtGroupCount) return;
+        WorkspaceGroup* grp = &g_filtGroups[g_expSelWs];
+        if (g_expSelWin < 0 || g_expSelWin >= grp->winCount) return;
+        WinItem target = grp->wins[g_expSelWin];
+        if (target.hwnd && IsWindow(target.hwnd)) PostMessageW(target.hwnd, WM_CLOSE, 0, 0);
+        if (target.id[0]) {
+            char cmd[128];
+            snprintf(cmd, sizeof(cmd), "command --id %s close", target.id);
+            WsSendText(cmd);
+        }
+        // Optimistically remove from g_wsGroups
+        EnterCriticalSection(&g_expLock);
+        for (int g = 0; g < g_wsGroupCount; g++) {
+            for (int i = 0; i < g_wsGroups[g].winCount; i++) {
+                if (g_wsGroups[g].wins[i].hwnd == target.hwnd) {
+                    for (int j = i; j < g_wsGroups[g].winCount - 1; j++) g_wsGroups[g].wins[j] = g_wsGroups[g].wins[j + 1];
+                    g_wsGroups[g].winCount--;
+                    break;
+                }
+            }
+        }
+        LeaveCriticalSection(&g_expLock);
+        ApplyExposeFilter();
+        return;
+    }
+    int idx = (int)SendMessageW(g_hwndExpList, LB_GETCURSEL, 0, 0);
+    if (idx < 0 || idx >= g_filtWinCount) return;
+    if (g_filtMeta[idx].rowType == 1) return; // Don't mass-close group header
+    HWND target = g_filtWins[idx].hwnd;
+    if (target && IsWindow(target)) PostMessageW(target, WM_CLOSE, 0, 0);
+    for (int i = 0; i < g_allWinCount; i++) {
+        if (g_allWins[i].hwnd == target) {
+            for (int j = i; j < g_allWinCount - 1; j++) g_allWins[j] = g_allWins[j + 1];
+            g_allWinCount--;
+            break;
+        }
+    }
+    ApplyExposeFilter();
+}
+
+static void EnsureSelectedWsVisible(void) {
+    if (g_expMode != 1 || g_expSelWs < 0 || g_expSelWs >= g_filtGroupCount) return;
+    RECT rc; GetClientRect(g_hwndExpose, &rc);
+    int pad = Px(24);
+    RECT cr = g_filtGroups[g_expSelWs].cardRect;
+    if (cr.right <= cr.left) return;
+    // cr is already shifted by -g_expScrollX
+    if (cr.left < pad) {
+        g_expScrollX -= (pad - cr.left);
+    } else if (cr.right > rc.right - pad) {
+        g_expScrollX += (cr.right - (rc.right - pad));
+    }
+    if (g_expScrollX < 0) g_expScrollX = 0;
+    if (g_expScrollX > g_expMaxScrollX) g_expScrollX = g_expMaxScrollX;
+}
+
+static void StepExposeSel(int delta) {
+    if (g_expMode == 1) {
+        if (g_filtGroupCount <= 0) return;
+        WorkspaceGroup* grp = &g_filtGroups[g_expSelWs];
+        if (grp->winCount <= 0) return;
+        int next = g_expSelWin + delta;
+        if (next < 0) {
+            if (g_expSelWs > 0) {
+                g_expSelWs--;
+                int prevCnt = g_filtGroups[g_expSelWs].winCount;
+                g_expSelWin = prevCnt > 0 ? prevCnt - 1 : 0;
+            } else {
+                g_expSelWin = 0;
+            }
+        } else if (next >= grp->winCount) {
+            if (g_expSelWs < g_filtGroupCount - 1) {
+                g_expSelWs++;
+                g_expSelWin = 0;
+            } else {
+                g_expSelWin = grp->winCount - 1;
+            }
+        } else {
+            g_expSelWin = next;
+        }
+        EnsureSelectedWsVisible();
+        InvalidateRect(g_hwndExpose, NULL, FALSE);
+        return;
+    }
+    if (g_filtWinCount <= 0) return;
+    int cur = (int)SendMessageW(g_hwndExpList, LB_GETCURSEL, 0, 0);
+    if (cur < 0) cur = 0;
+    int next = cur + delta;
+    if (next < 0) next = 0;
+    if (next >= g_filtWinCount) next = g_filtWinCount - 1;
+    g_expSel = next;
+    SendMessageW(g_hwndExpList, LB_SETCURSEL, next, 0);
+}
+
+static void StepExposeWs(int delta) {
+    if (g_expMode != 1 || g_filtGroupCount <= 0) return;
+    int nextWs = g_expSelWs + delta;
+    if (nextWs < 0) nextWs = 0;
+    if (nextWs >= g_filtGroupCount) nextWs = g_filtGroupCount - 1;
+    if (nextWs == g_expSelWs) return;
+    g_expSelWs = nextWs;
+    int cnt = g_filtGroups[g_expSelWs].winCount;
+    if (cnt <= 0) g_expSelWin = 0;
+    else if (g_expSelWin >= cnt) g_expSelWin = cnt - 1;
+    EnsureSelectedWsVisible();
+    InvalidateRect(g_hwndExpose, NULL, FALSE);
+}
+
+static void ScrollExposeX(int dx) {
+    if (g_expMode != 1 || g_expMaxScrollX <= 0) return;
+    g_expScrollX += dx;
+    if (g_expScrollX < 0) g_expScrollX = 0;
+    if (g_expScrollX > g_expMaxScrollX) g_expScrollX = g_expMaxScrollX;
+    InvalidateRect(g_hwndExpose, NULL, FALSE);
+}
+
+static void ShowExpose(int autoFromStart) {
+    g_expAutoShown = autoFromStart;
+    g_expMode = autoFromStart ? 0 : 1;
+    g_expVisible = 1;
+    g_expScrollX = 0;
+    g_expSelWs = 0;
+    g_expSelWin = 0;
+    // Request fresh workspaces+windows tree over persistent WS (zero subprocess fork, <1ms!)
+    WsSendText("query workspaces");
+    if (g_expMode == 1) PositionExposeFullscreen();
+    else PositionExposeOnRight();
+    SetWindowTextW(g_hwndExpFilter, L"");
+    LoadExposeWindowsFromCache();
+    // Pre-select the focused workspace / window
+    if (g_expMode == 1 && g_filtGroupCount > 0) {
+        for (int g = 0; g < g_filtGroupCount; g++) {
+            if (g_filtGroups[g].hasFocus) {
+                g_expSelWs = g;
+                for (int i = 0; i < g_filtGroups[g].winCount; i++) {
+                    if (g_filtGroups[g].wins[i].hasFocus) {
+                        g_expSelWin = i;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    ShowWindow(g_hwndExpose, autoFromStart ? SW_SHOWNOACTIVATE : SW_SHOW);
+    InvalidateRect(g_hwndExpose, NULL, FALSE);
+    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    if (!autoFromStart) {
+        SetForegroundWindow(g_hwndExpose);
+        SetFocus(g_hwndExpFilter);
+    }
+}
+
+static void HideExpose(void) {
+    if (!g_expVisible) return;
+    g_expAutoShown = 0;
+    g_expVisible = 0;
+    ShowWindow(g_hwndExpose, SW_HIDE);
+    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    TrimWorkingSet();
+}
+
+static void ToggleExpose(void) {
+    if (g_expVisible && g_expMode == 1) HideExpose();
+    else ShowExpose(0);
+}
+
+static LRESULT CALLBACK ExposeFilterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideExpose(); return 0; }
+        if (wp == VK_RETURN) { FocusSelectedExpose(); return 0; }
+        if (wp == VK_DOWN)   { StepExposeSel(1); return 0; }
+        if (wp == VK_UP)     { StepExposeSel(-1); return 0; }
+        if (wp == VK_RIGHT && g_expMode == 1 && GetWindowTextLengthW(hwnd) == 0) { StepExposeWs(1); return 0; }
+        if (wp == VK_LEFT  && g_expMode == 1 && GetWindowTextLengthW(hwnd) == 0) { StepExposeWs(-1); return 0; }
+        if (wp == VK_DELETE && GetWindowTextLengthW(hwnd) == 0) { CloseSelectedExpose(); return 0; }
+    } else if (msg == WM_MOUSEHWHEEL) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (g_expMode == 1 && g_expMaxScrollX > 0) ScrollExposeX(delta > 0 ? Px(120) : -Px(120));
+        else if (delta > 0) StepExposeSel(1);
+        else if (delta < 0) StepExposeSel(-1);
+        return 0;
+    } else if (msg == WM_XBUTTONDOWN) {
+        WORD btn = GET_XBUTTON_WPARAM(wp);
+        if (btn == XBUTTON1) HideExpose();
+        else if (btn == XBUTTON2) FocusSelectedExpose();
+        return 0;
+    }
+    return CallWindowProcW(g_origFilterProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK ExposeListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEMOVE) {
+        LRESULT idx = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
+        if (HIWORD(idx) == 0) {
+            int i = LOWORD(idx);
+            int cur = (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < g_filtWinCount && i != cur) {
+                g_expSel = i;
+                SendMessageW(hwnd, LB_SETCURSEL, i, 0);
+            }
+        }
+        return 0;
+    } else if (msg == WM_LBUTTONDOWN) {
+        LRESULT idx = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
+        if (HIWORD(idx) == 0) {
+            int i = LOWORD(idx);
+            if (i >= 0 && i < g_filtWinCount) {
+                g_expSel = i;
+                SendMessageW(hwnd, LB_SETCURSEL, i, 0);
+                if (g_filtMeta[i].rowType == 1) {
+                    // Group header dropdown: open immediately on mouse DOWN and track drag-release
+                    if (!g_filtMeta[i].isExpanded) {
+                        ToggleExpandedGroup(g_filtWins[i].procName);
+                        ApplyExposeFilter();
+                        g_expDragActive = 1;
+                        g_expDragStartIdx = i;
+                        SetCapture(hwnd);
+                    } else {
+                        // Already open: collapse on click
+                        ToggleExpandedGroup(g_filtWins[i].procName);
+                        ApplyExposeFilter();
+                    }
+                    return 0;
+                }
+                // Regular window item: single-click focus!
+                FocusSelectedExpose();
+                return 0;
+            }
+        }
+    } else if (msg == WM_LBUTTONUP) {
+        if (g_expDragActive) {
+            g_expDragActive = 0;
+            ReleaseCapture();
+            LRESULT idx = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
+            if (HIWORD(idx) == 0) {
+                int i = LOWORD(idx);
+                if (i >= 0 && i < g_filtWinCount && i != g_expDragStartIdx && g_filtMeta[i].rowType != 1) {
+                    g_expSel = i;
+                    SendMessageW(hwnd, LB_SETCURSEL, i, 0);
+                    g_expDragStartIdx = -1;
+                    FocusSelectedExpose();
+                    return 0;
+                }
+            }
+            // Released on trigger header (or outside): keep expanded!
+            g_expDragStartIdx = -1;
+            return 0;
+        }
+    } else if (msg == WM_CAPTURECHANGED) {
+        g_expDragActive = 0;
+        g_expDragStartIdx = -1;
+    } else if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideExpose(); return 0; }
+        if (wp == VK_RETURN) { FocusSelectedExpose(); return 0; }
+        if (wp == VK_DELETE) { CloseSelectedExpose(); return 0; }
+    } else if (msg == WM_MOUSEHWHEEL) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta > 0) StepExposeSel(1);
+        else if (delta < 0) StepExposeSel(-1);
+        return 0;
+    } else if (msg == WM_XBUTTONDOWN) {
+        WORD btn = GET_XBUTTON_WPARAM(wp);
+        if (btn == XBUTTON1) HideExpose();
+        else if (btn == XBUTTON2) FocusSelectedExpose();
+        return 0;
+    }
+    return CallWindowProcW(g_origListProc, hwnd, msg, wp, lp);
+}
+
+static void PaintExposeFullscreen(HWND hwnd, HDC hdcOut) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
+
+    HDC hdc = CreateCompatibleDC(hdcOut);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+    FillRect(hdc, &rc, g_brBg);
+
+    int hdrH = Px(58);
+    int footH = Px(34);
+    int padX = Px(28);
+    int padTop = hdrH + Px(14);
+    int availH = h - padTop - footH - Px(14);
+
+    // Header bar background + hairline
+    RECT hdrRc = { 0, 0, w, hdrH };
+    FillRect(hdc, &hdrRc, g_brCard);
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        MoveToEx(hdc, 0, hdrH - 1, NULL);
+        LineTo(hdc, w, hdrH - 1);
+        SelectObject(hdc, oldP);
+    }
+
+    // Header left: title + count
+    int totalWins = 0;
+    for (int g = 0; g < g_filtGroupCount; g++) totalWins += g_filtGroups[g].winCount;
+    RECT hr = { padX, 0, w / 2 - Px(200), hdrH };
+    DrawTextCell(hdc, g_fontHead, L"WORKSPACES \u00B7 EXPOSE", &hr, COL_ACCENT, DT_LEFT);
+
+    wchar_t summary[64];
+    wsprintfW(summary, L"%d workspaces \u00B7 %d windows", g_filtGroupCount, totalWins);
+    RECT sr = { w / 2 + Px(206), 0, w - padX, hdrH };
+    DrawTextCell(hdc, g_fontSub, summary, &sr, COL_MUTED2, DT_RIGHT);
+
+    // Workspace responsive wrapping grid (always fits inside ClientSize.Width symmetrically)
+    int wsCnt = g_filtGroupCount;
+    if (wsCnt == 0) {
+        RECT emptyRc = { padX, padTop, w - padX, padTop + availH };
+        DrawTextCell(hdc, g_fontHead, L"No matching windows", &emptyRc, COL_MUTED2, DT_CENTER);
+        g_expMaxScrollX = 0;
+        g_expScrollX = 0;
+    } else {
+        int colGap = Px(16);
+        int rowGapGrid = Px(16);
+        int availW = w - padX * 2;
+        int minColW = Px(260);
+        int maxCols = (availW + colGap) / (minColW + colGap);
+        if (maxCols < 1) maxCols = 1;
+        if (maxCols > 5) maxCols = 5;
+        int cols = (wsCnt < maxCols) ? wsCnt : maxCols;
+        int rows = (wsCnt + cols - 1) / cols;
+
+        int colW = (availW - (cols - 1) * colGap) / cols;
+        if (cols == 1 && colW > Px(820)) colW = Px(820);
+        int totalW = cols * colW + (cols - 1) * colGap;
+        int startX = padX + (availW - totalW) / 2;
+
+        g_expMaxScrollX = 0;
+        g_expScrollX = 0;
+
+        int wsHdrH = Px(42);
+        int rowH = Px(58);
+        int rowGap = Px(8);
+        int maxCardH = (availH - (rows - 1) * rowGapGrid) / rows;
+        if (maxCardH < Px(120)) maxCardH = Px(120);
+
+        for (int r = 0; r < rows; r++) {
+            int rowStart = r * cols;
+            int rowEnd = rowStart + cols;
+            if (rowEnd > wsCnt) rowEnd = wsCnt;
+            int rowCols = rowEnd - rowStart;
+            int rowTotalW = rowCols * colW + (rowCols - 1) * colGap;
+            int rowStartX = (rows > 1 && rowCols < cols) ? (padX + (availW - rowTotalW) / 2) : startX;
+            int cy = padTop + r * (maxCardH + rowGapGrid);
+
+            for (int g = rowStart; g < rowEnd; g++) {
+                WorkspaceGroup* grp = &g_filtGroups[g];
+                int colIdx = g - rowStart;
+                int cx = rowStartX + colIdx * (colW + colGap);
+
+                // Compute tight card height when fewer windows, clamped so nothing clips past bottom footer
+                int needH = wsHdrH + Px(14) + (grp->winCount > 0 ? grp->winCount * (rowH + rowGap) - rowGap : Px(56)) + Px(14);
+                int ch = needH < maxCardH ? needH : maxCardH;
+                if (ch < Px(120)) ch = Px(120);
+                if (cy + ch > h - footH - Px(8)) ch = (h - footH - Px(8)) - cy;
+                if (ch < Px(60)) continue;
+
+                RECT cr = { cx, cy, cx + colW, cy + ch };
+                grp->cardRect = cr;
+
+            // Skip completely offscreen cards
+            if (cr.right < 0 || cr.left > w) continue;
+
+            // Card background
+            FillRect(hdc, &cr, g_brCard);
+
+            // Workspace header strip
+            RECT whr = { cr.left, cr.top, cr.right, cr.top + wsHdrH };
+            FillRect(hdc, &whr, (grp->hasFocus || g == g_expSelWs) ? g_brHover : g_brBg);
+
+            // Badge text
+            wchar_t badge[40];
+            if (_wcsicmp(grp->name, L"scratch") == 0) wsprintfW(badge, L"Scratch");
+            else wsprintfW(badge, L"WS %s", grp->name);
+
+            int bw = MeasureTextW(hdc, g_fontHead, badge) + Px(20);
+            RECT brc = { cr.left + Px(12), cr.top + Px(8), cr.left + Px(12) + bw, cr.top + wsHdrH - Px(8) };
+            HBRUSH bBr = CreateSolidBrush(grp->hasFocus ? COL_ACCENT : (grp->isDisplayed ? COL_CYAN : COL_SEL));
+            FillRect(hdc, &brc, bBr);
+            DeleteObject(bBr);
+            DrawTextCell(hdc, g_fontHead, badge, &brc,
+                         (grp->hasFocus || grp->isDisplayed) ? COL_BG : COL_FG, DT_CENTER);
+
+            // Window count / state on right of workspace header
+            wchar_t meta[48];
+            if (grp->hasFocus) wsprintfW(meta, L"ACTIVE \u00B7 %d", grp->winCount);
+            else if (grp->isDisplayed) wsprintfW(meta, L"SHOWN \u00B7 %d", grp->winCount);
+            else wsprintfW(meta, L"%d", grp->winCount);
+            RECT mrc = { brc.right + Px(8), cr.top, cr.right - Px(14), cr.top + wsHdrH };
+            DrawTextCell(hdc, g_fontSub, meta, &mrc, grp->hasFocus ? COL_CYAN : COL_MUTED2, DT_RIGHT);
+
+            // Divider under workspace header
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, grp->hasFocus ? g_penAccent : g_penBorder);
+                MoveToEx(hdc, cr.left, cr.top + wsHdrH, NULL);
+                LineTo(hdc, cr.right, cr.top + wsHdrH);
+                SelectObject(hdc, oldP);
+            }
+
+            // Windows inside workspace card
+            int wy = cr.top + wsHdrH + Px(12);
+            int innerPad = Px(12);
+            if (grp->winCount == 0) {
+                RECT er = { cr.left + innerPad, wy, cr.right - innerPad, wy + Px(44) };
+                DrawTextCell(hdc, g_fontSub, L"Empty workspace", &er, COL_MUTED, DT_CENTER);
+            } else {
+                for (int i = 0; i < grp->winCount; i++) {
+                    WinItem* it = &grp->wins[i];
+                    if (wy + rowH > cr.bottom - Px(8)) {
+                        ZeroMemory(&it->hitRect, sizeof(RECT));
+                        continue;
+                    }
+                    RECT wr = { cr.left + innerPad, wy, cr.right - innerPad, wy + rowH };
+                    it->hitRect = wr;
+
+                    int isSel = (g == g_expSelWs && i == g_expSelWin);
+                    FillRect(hdc, &wr, isSel ? g_brSel : g_brBg);
+
+                    if (isSel) {
+                        RECT bar = { wr.left, wr.top, wr.left + Px(3), wr.bottom };
+                        HBRUSH aBr = CreateSolidBrush(COL_ACCENT);
+                        FillRect(hdc, &bar, aBr);
+                        DeleteObject(aBr);
+                    } else if (it->hasFocus) {
+                        RECT bar = { wr.left, wr.top, wr.left + Px(3), wr.bottom };
+                        HBRUSH cBr = CreateSolidBrush(COL_CYAN);
+                        FillRect(hdc, &bar, cBr);
+                        DeleteObject(cBr);
+                    }
+
+                    // Cached icon
+                    int iconSz = Px(28);
+                    int ix = wr.left + Px(12);
+                    int iy = wr.top + (rowH - iconSz) / 2;
+                    if (it->hIcon) {
+                        DrawIconEx(hdc, ix, iy, it->hIcon, iconSz, iconSz, 0, NULL, DI_NORMAL);
+                    } else {
+                        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, g_brHover);
+                        Ellipse(hdc, ix + Px(4), iy + Px(4), ix + iconSz - Px(4), iy + iconSz - Px(4));
+                        SelectObject(hdc, oldBr);
+                    }
+
+                    // Title + process name
+                    int tx = ix + iconSz + Px(12);
+                    int tagW = (it->hasFocus || it->isMinimized) ? Px(46) : 0;
+                    int trRight = wr.right - Px(12) - tagW;
+                    RECT tr1 = { tx, wr.top + Px(9), trRight, wr.top + Px(31) };
+                    RECT tr2 = { tx, wr.top + Px(30), trRight, wr.top + Px(49) };
+                    DrawTextCell(hdc, g_fontRowBold, it->title, &tr1, isSel ? RGB(255,255,255) : COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+                    DrawTextCell(hdc, g_fontSub, it->procName, &tr2, isSel ? COL_CYAN : COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+
+                    if (tagW > 0) {
+                        RECT tg = { trRight + Px(4), wr.top, wr.right - Px(10), wr.bottom };
+                        DrawTextCell(hdc, g_fontSub, it->hasFocus ? L"FOCUS" : L"MIN", &tg,
+                                     it->hasFocus ? COL_CYAN : COL_MUTED, DT_RIGHT);
+                    }
+
+                    wy += rowH + rowGap;
+                }
+            }
+
+            // Card border
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            HPEN oldP = (HPEN)SelectObject(hdc, (g == g_expSelWs || grp->hasFocus) ? g_penAccent : g_penBorder);
+            Rectangle(hdc, cr.left, cr.top, cr.right, cr.bottom);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+            }
+        }
+    }
+
+    // Footer bar
+    RECT ftrRc = { 0, h - footH, w, h };
+    FillRect(hdc, &ftrRc, g_brCard);
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        MoveToEx(hdc, 0, h - footH, NULL);
+        LineTo(hdc, w, h - footH);
+        SelectObject(hdc, oldP);
+    }
+    RECT fr = { padX, h - footH, w - padX, h };
+    DrawTextCell(hdc, g_fontSub,
+                 L"\u2191\u2193\u2190\u2192 navigate  \u00B7  Enter / Click focus  \u00B7  Del close  \u00B7  Swipe scroll  \u00B7  Esc hide",
+                 &fr, COL_MUTED2, DT_CENTER);
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+}
+
+static LRESULT CALLBACK ExposeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE:
+            g_hwndExpFilter = CreateWindowExW(
+                WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                Px(16), Px(38), Px(300), Px(28),
+                hwnd, (HMENU)(INT_PTR)ID_EXPOSE_FILTER, g_hInst, NULL);
+            SendMessageW(g_hwndExpFilter, WM_SETFONT, (WPARAM)g_fontFilter, TRUE);
+            g_origFilterProc = (WNDPROC)SetWindowLongPtrW(g_hwndExpFilter, GWLP_WNDPROC, (LONG_PTR)ExposeFilterProc);
+
+            g_hwndExpList = CreateWindowExW(
+                0, L"LISTBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                Px(16), Px(74), Px(300), Px(300),
+                hwnd, (HMENU)(INT_PTR)ID_EXPOSE_LIST, g_hInst, NULL);
+            SendMessageW(g_hwndExpList, LB_SETITEMHEIGHT, 0, Px(42));
+            g_origListProc = (WNDPROC)SetWindowLongPtrW(g_hwndExpList, GWLP_WNDPROC, (LONG_PTR)ExposeListProc);
+            return 0;
+
+        case WM_APP_WINDOWS_UPDATED:
+            if (g_expVisible) LoadExposeWindowsFromCache();
+            return 0;
+
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_EXPOSE_FILTER && HIWORD(wp) == EN_CHANGE) {
+                ApplyExposeFilter();
+                return 0;
+            }
+            break;
+
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = (HDC)wp;
+            SetTextColor(hdc, COL_FG);
+            SetBkColor(hdc, COL_CARD);
+            return (LRESULT)g_brCard;
+        }
+
+        case WM_CTLCOLORLISTBOX:
+            return (LRESULT)g_brCard;
+
+        case WM_DRAWITEM: {
+            LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+            if (dis->CtlID != ID_EXPOSE_LIST) break;
+            if ((int)dis->itemID < 0 || (int)dis->itemID >= g_filtWinCount) return TRUE;
+
+            WinItem* it = &g_filtWins[dis->itemID];
+            CompactRowMeta* meta = &g_filtMeta[dis->itemID];
+            int sel = (dis->itemState & ODS_SELECTED) != 0;
+
+            if (meta->rowType == 1) {
+                // Collapsed/expanded group header row
+                FillRect(dis->hDC, &dis->rcItem, sel ? g_brSel : g_brBg);
+                int iconSz = Px(24);
+                int ix = dis->rcItem.left + Px(10);
+                int iy = dis->rcItem.top + (dis->rcItem.bottom - dis->rcItem.top - iconSz) / 2;
+                if (it->hIcon) {
+                    DrawIconEx(dis->hDC, ix, iy, it->hIcon, iconSz, iconSz, 0, NULL, DI_NORMAL);
+                }
+                int badgeW = Px(26);
+                int badgeH = Px(18);
+                int bx = dis->rcItem.right - badgeW - Px(10);
+                int by = dis->rcItem.top + (dis->rcItem.bottom - dis->rcItem.top - badgeH) / 2;
+                RECT brc = { bx, by, bx + badgeW, by + badgeH };
+                FillRect(dis->hDC, &brc, g_brHover);
+                wchar_t cntTxt[16];
+                wsprintfW(cntTxt, L"%d", meta->groupCount);
+                DrawTextCell(dis->hDC, g_fontSub, cntTxt, &brc, COL_CYAN, DT_CENTER);
+
+                int tx = ix + iconSz + Px(10);
+                RECT tr1 = { tx, dis->rcItem.top + Px(4), bx - Px(8), dis->rcItem.top + Px(23) };
+                RECT tr2 = { tx, dis->rcItem.top + Px(22), bx - Px(8), dis->rcItem.top + Px(38) };
+                DrawTextCell(dis->hDC, g_fontRowBold, it->procName, &tr1, sel ? RGB(255,255,255) : COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+                DrawTextCell(dis->hDC, g_fontSub, meta->isExpanded ? L"\u25BE click to collapse" : L"\u25B8 click to expand", &tr2, COL_ACCENT, DT_LEFT);
+                return TRUE;
+            }
+
+            FillRect(dis->hDC, &dis->rcItem, sel ? g_brSel : g_brCard);
+            int indent = (meta->rowType == 2) ? Px(20) : 0;
+            if (meta->rowType == 2) {
+                RECT bar = { dis->rcItem.left + Px(10), dis->rcItem.top, dis->rcItem.left + Px(12), dis->rcItem.bottom };
+                FillRect(dis->hDC, &bar, g_brSel);
+            }
+
+            int iconSz = (meta->rowType == 2) ? Px(18) : Px(24);
+            int ix = dis->rcItem.left + Px(10) + indent;
+            int iy = dis->rcItem.top + (dis->rcItem.bottom - dis->rcItem.top - iconSz) / 2;
+            if (it->hIcon) {
+                DrawIconEx(dis->hDC, ix, iy, it->hIcon, iconSz, iconSz, 0, NULL, DI_NORMAL);
+            } else {
+                HBRUSH oldBr = (HBRUSH)SelectObject(dis->hDC, g_brHover);
+                Ellipse(dis->hDC, ix + Px(4), iy + Px(4), ix + iconSz - Px(4), iy + iconSz - Px(4));
+                SelectObject(dis->hDC, oldBr);
+            }
+
+            int tx = ix + iconSz + Px(10);
+            int right = dis->rcItem.right - Px(10);
+            RECT tr1 = { tx, dis->rcItem.top + Px(4), right, dis->rcItem.top + Px(23) };
+            RECT tr2 = { tx, dis->rcItem.top + Px(22), right, dis->rcItem.top + Px(38) };
+            DrawTextCell(dis->hDC, g_fontRowBold, it->title, &tr1, sel ? RGB(255,255,255) : COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+            wchar_t sub[96];
+            if (meta->rowType == 2) {
+                if (it->wsName[0]) wsprintfW(sub, L"WS %s", it->wsName);
+                else sub[0] = L'\0';
+            } else {
+                if (it->wsName[0]) wsprintfW(sub, L"%s \u00B7 WS %s", it->procName, it->wsName);
+                else lstrcpynW(sub, it->procName, 96);
+            }
+            DrawTextCell(dis->hDC, g_fontSub, sub, &tr2, sel ? COL_CYAN : COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+            return TRUE;
+        }
+
+        case WM_MOUSEMOVE:
+            if (g_expMode == 1) {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                int hitWs = -1, hitWin = -1;
+                for (int g = 0; g < g_filtGroupCount; g++) {
+                    for (int i = 0; i < g_filtGroups[g].winCount; i++) {
+                        if (PtInRect(&g_filtGroups[g].wins[i].hitRect, pt)) {
+                            hitWs = g;
+                            hitWin = i;
+                            break;
+                        }
+                    }
+                    if (hitWs >= 0) break;
+                }
+                if (hitWs >= 0 && (hitWs != g_expSelWs || hitWin != g_expSelWin)) {
+                    g_expSelWs = hitWs;
+                    g_expSelWin = hitWin;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                SetCursor(LoadCursorW(NULL, hitWs >= 0 ? IDC_HAND : IDC_ARROW));
+                return 0;
+            } else {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                int onChk = PtInRect(&g_rcCompactAllChk, pt) || PtInRect(&g_rcCompactGroupChk, pt);
+                SetCursor(LoadCursorW(NULL, onChk ? IDC_HAND : IDC_ARROW));
+                return 0;
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+            if (g_expMode == 1) {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                for (int g = 0; g < g_filtGroupCount; g++) {
+                    for (int i = 0; i < g_filtGroups[g].winCount; i++) {
+                        if (PtInRect(&g_filtGroups[g].wins[i].hitRect, pt)) {
+                            g_expSelWs = g;
+                            g_expSelWin = i;
+                            FocusSelectedExpose();
+                            return 0;
+                        }
+                    }
+                    // Clicking workspace card header switches to that workspace
+                    if (PtInRect(&g_filtGroups[g].cardRect, pt)) {
+                        g_expSelWs = g;
+                        g_expSelWin = 0;
+                        if (g_filtGroups[g].winCount == 0) FocusSelectedExpose();
+                        else {
+                            char wsUtf8[64], cmd[128];
+                            WideCharToMultiByte(CP_UTF8, 0, g_filtGroups[g].name, -1, wsUtf8, sizeof(wsUtf8), NULL, NULL);
+                            HideExpose();
+                            snprintf(cmd, sizeof(cmd), "command focus --workspace %s", wsUtf8);
+                            WsSendText(cmd);
+                        }
+                        return 0;
+                    }
+                }
+                // Click outside cards (below header, above footer) dismisses
+                RECT rc; GetClientRect(hwnd, &rc);
+                if (pt.y > Px(58) && pt.y < rc.bottom - Px(34)) {
+                    HideExpose();
+                }
+                return 0;
+            } else {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                if (PtInRect(&g_rcCompactAllChk, pt)) {
+                    g_expCompactAll = !g_expCompactAll;
+                    SaveShellState();
+                    LoadExposeWindowsFromCache();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&g_rcCompactGroupChk, pt)) {
+                    g_expCompactGroup = !g_expCompactGroup;
+                    SaveShellState();
+                    ApplyExposeFilter();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+            break;
+
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { HideExpose(); return 0; }
+            if (wp == VK_RETURN) { FocusSelectedExpose(); return 0; }
+            if (wp == VK_DOWN)   { StepExposeSel(1); return 0; }
+            if (wp == VK_UP)     { StepExposeSel(-1); return 0; }
+            if (wp == VK_RIGHT && g_expMode == 1) { StepExposeWs(1); return 0; }
+            if (wp == VK_LEFT  && g_expMode == 1) { StepExposeWs(-1); return 0; }
+            if (wp == VK_DELETE) { CloseSelectedExpose(); return 0; }
+            break;
+
+        case WM_MOUSEHWHEEL: {
+            short delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (g_expMode == 1 && g_expMaxScrollX > 0) ScrollExposeX(delta > 0 ? Px(120) : -Px(120));
+            else if (delta > 0) StepExposeSel(1);
+            else if (delta < 0) StepExposeSel(-1);
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            short delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (g_expMode == 1) StepExposeSel(delta > 0 ? -1 : 1);
+            return 0;
+        }
+
+        case WM_XBUTTONDOWN: {
+            WORD btn = GET_XBUTTON_WPARAM(wp);
+            if (btn == XBUTTON1) HideExpose();
+            else if (btn == XBUTTON2) FocusSelectedExpose();
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (g_expMode == 1) {
+                PaintExposeFullscreen(hwnd, hdc);
+            } else {
+                RECT rc; GetClientRect(hwnd, &rc);
+                FillRect(hdc, &rc, g_brBg);
+
+                // Clickable "All desktops" & "Group" checkboxes on right side of header
+                int boxSz = Px(14);
+                int chkTop = Px(12);
+                int chkBot = Px(32);
+                int by = chkTop + (chkBot - chkTop - boxSz) / 2;
+
+                // Rightmost: "All desktops"
+                const wchar_t* chkLbl = L"All desktops";
+                int chkLblW = MeasureTextW(hdc, g_fontSub, chkLbl);
+                int chkRight = rc.right - Px(16);
+                int chkLeft = chkRight - (boxSz + Px(6) + chkLblW);
+                g_rcCompactAllChk.left = chkLeft - Px(4);
+                g_rcCompactAllChk.top = chkTop - Px(2);
+                g_rcCompactAllChk.right = chkRight + Px(4);
+                g_rcCompactAllChk.bottom = chkBot + Px(2);
+
+                // Left of it: "Group"
+                const wchar_t* grpLbl = L"Group";
+                int grpLblW = MeasureTextW(hdc, g_fontSub, grpLbl);
+                int grpRight = chkLeft - Px(14);
+                int grpLeft = grpRight - (boxSz + Px(6) + grpLblW);
+                g_rcCompactGroupChk.left = grpLeft - Px(4);
+                g_rcCompactGroupChk.top = chkTop - Px(2);
+                g_rcCompactGroupChk.right = grpRight + Px(4);
+                g_rcCompactGroupChk.bottom = chkBot + Px(2);
+
+                RECT hr = { Px(16), Px(12), grpLeft - Px(10), Px(32) };
+                DrawTextCell(hdc, g_fontHead, g_expCompactAll ? L"ALL WINDOWS" : L"THIS DESKTOP", &hr, COL_ACCENT, DT_LEFT);
+
+                // Draw "Group" checkbox
+                RECT gbx = { grpLeft, by, grpLeft + boxSz, by + boxSz };
+                FillRect(hdc, &gbx, g_expCompactGroup ? g_brSel : g_brCard);
+                {
+                    HPEN oldP = (HPEN)SelectObject(hdc, g_expCompactGroup ? g_penAccent : g_penBorder);
+                    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    Rectangle(hdc, gbx.left, gbx.top, gbx.right, gbx.bottom);
+                    SelectObject(hdc, oldBr);
+                    SelectObject(hdc, oldP);
+                }
+                if (g_expCompactGroup) DrawTextCell(hdc, g_fontSub, L"\u2713", &gbx, COL_CYAN, DT_CENTER);
+                RECT glr = { grpLeft + boxSz + Px(6), chkTop, grpRight, chkBot };
+                DrawTextCell(hdc, g_fontSub, grpLbl, &glr, g_expCompactGroup ? COL_FG : COL_MUTED2, DT_LEFT);
+
+                // Draw "All desktops" checkbox
+                RECT bx = { chkLeft, by, chkLeft + boxSz, by + boxSz };
+                FillRect(hdc, &bx, g_expCompactAll ? g_brSel : g_brCard);
+                {
+                    HPEN oldP = (HPEN)SelectObject(hdc, g_expCompactAll ? g_penAccent : g_penBorder);
+                    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    Rectangle(hdc, bx.left, bx.top, bx.right, bx.bottom);
+                    SelectObject(hdc, oldBr);
+                    SelectObject(hdc, oldP);
+                }
+                if (g_expCompactAll) DrawTextCell(hdc, g_fontSub, L"\u2713", &bx, COL_CYAN, DT_CENTER);
+                RECT lr = { chkLeft + boxSz + Px(6), chkTop, chkRight, chkBot };
+                DrawTextCell(hdc, g_fontSub, chkLbl, &lr, g_expCompactAll ? COL_FG : COL_MUTED2, DT_LEFT);
+
+                RECT fr = { Px(16), rc.bottom - Px(28), rc.right - Px(16), rc.bottom - Px(8) };
+                DrawTextCell(hdc, g_fontSub, L"Enter / Click focus  \u00B7  Del close  \u00B7  Esc hide", &fr, COL_MUTED2, DT_LEFT);
+
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+                Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+                SelectObject(hdc, oldP);
+                SelectObject(hdc, oldBr);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Instant Terminal Switcher ----------------
+typedef struct {
+    const wchar_t* key;
+    const wchar_t* label;
+    const wchar_t* hint;
+    const wchar_t* profile;
+} TermItem;
+
+static const TermItem g_termItems[7] = {
+    { L"1", L"PowerShell (User)",  L"fast", L"ps" },
+    { L"2", L"PowerShell (Admin)", L"UAC",  L"ps-admin" },
+    { L"3", L"WSL (User)",         L"arch", L"wsl" },
+    { L"4", L"WSL (Root)",         L"root", L"wsl-root" },
+    { L"5", L"CMD (User)",         L"84ms", L"cmd" },
+    { L"6", L"CMD (Admin)",        L"UAC",  L"cmd-admin" },
+    { L"7", L"Windows Terminal",   L"tabs", L"wt" }
+};
+static const int g_termCount = 7;
+
+static void LaunchTermProfile(const wchar_t* profile) {
+    const wchar_t* alac = L"D:\\Work\\alacritty\\target\\release\\tabacritty.exe";
+    if (_wcsicmp(profile, L"ps") == 0) {
+        LaunchHidden(alac, L"");
+    } else if (_wcsicmp(profile, L"ps-admin") == 0) {
+        ShellExecuteW(NULL, L"runas", alac, L"", NULL, SW_SHOWNORMAL);
+    } else if (_wcsicmp(profile, L"wsl") == 0) {
+        LaunchHidden(alac, L"-e wsl.exe --cd ~");
+    } else if (_wcsicmp(profile, L"wsl-root") == 0) {
+        LaunchHidden(alac, L"-e wsl.exe -u root --cd ~");
+    } else if (_wcsicmp(profile, L"cmd") == 0) {
+        LaunchHidden(alac, L"-e cmd.exe /K");
+    } else if (_wcsicmp(profile, L"cmd-admin") == 0) {
+        ShellExecuteW(NULL, L"runas", alac, L"-e cmd.exe /K", NULL, SW_SHOWNORMAL);
+    } else if (_wcsicmp(profile, L"wt") == 0) {
+        ShellOpen(L"wt.exe", NULL, NULL);
+    }
+}
+
+static void PositionTermSwitcher(void) {
+    int w = Px(340);
+    int h = g_termCount * Px(32) + Px(68);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.left + ((wa.right - wa.left) - w) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    SetWindowPos(g_hwndTerm, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    InvalidateRect(g_hwndTerm, NULL, FALSE);
+}
+
+static void ShowTermSwitcher(void) {
+    g_termSel = 0;
+    g_termVisible = 1;
+    PositionTermSwitcher();
+    ShowWindow(g_hwndTerm, SW_SHOW);
+    SetForegroundWindow(g_hwndTerm);
+    SetFocus(g_hwndTerm);
+}
+
+static void HideTermSwitcher(void) {
+    if (!g_termVisible) return;
+    g_termVisible = 0;
+    ShowWindow(g_hwndTerm, SW_HIDE);
+    TrimWorkingSet();
+}
+
+static void ToggleTermSwitcher(void) {
+    if (g_termVisible) HideTermSwitcher();
+    else ShowTermSwitcher();
+}
+
+static LRESULT CALLBACK TermProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_termVisible) HideTermSwitcher();
+            return 0;
+
+        case WM_KEYDOWN: {
+            if (wp == VK_ESCAPE) { HideTermSwitcher(); return 0; }
+            if (wp == VK_DOWN) {
+                g_termSel = (g_termSel + 1) % g_termCount;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_UP) {
+                g_termSel = (g_termSel - 1 + g_termCount) % g_termCount;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_RETURN) {
+                const wchar_t* prof = g_termItems[g_termSel].profile;
+                HideTermSwitcher();
+                LaunchTermProfile(prof);
+                return 0;
+            }
+            int digit = 0;
+            if (wp >= '1' && wp <= '7') digit = (int)(wp - '0');
+            else if (wp >= VK_NUMPAD1 && wp <= VK_NUMPAD7) digit = (int)(wp - VK_NUMPAD0);
+            if (digit > 0 && digit <= g_termCount) {
+                const wchar_t* prof = g_termItems[digit - 1].profile;
+                HideTermSwitcher();
+                LaunchTermProfile(prof);
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            int y = (short)HIWORD(lp);
+            int idx = (y - Px(36)) / Px(32);
+            if (idx >= 0 && idx < g_termCount && idx != g_termSel) {
+                g_termSel = idx;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            SetCursor(LoadCursorW(NULL, (idx >= 0 && idx < g_termCount) ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            int y = (short)HIWORD(lp);
+            int idx = (y - Px(36)) / Px(32);
+            if (idx >= 0 && idx < g_termCount) {
+                const wchar_t* prof = g_termItems[idx].profile;
+                HideTermSwitcher();
+                LaunchTermProfile(prof);
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HDC hdc = CreateCompatibleDC(hdcOut);
+            HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+            HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+            FillRect(hdc, &rc, g_brBg);
+
+            RECT hr = { Px(14), Px(10), w - Px(14), Px(32) };
+            DrawTextCell(hdc, g_fontHead, L"Terminal Switcher", &hr, COL_CYAN, DT_LEFT);
+
+            int y = Px(36);
+            int rowH = Px(30);
+            int stepY = Px(32);
+            int padL = Px(12), keyW = Px(20), padR = Px(12), hintW = Px(64);
+
+            for (int i = 0; i < g_termCount; i++) {
+                RECT rr = { Px(10), y, w - Px(10), y + rowH };
+                FillRect(hdc, &rr, (i == g_termSel) ? g_brHover : g_brCard);
+
+                RECT kr = { rr.left + padL, y, rr.left + padL + keyW, y + rowH };
+                DrawTextCell(hdc, g_fontRow, g_termItems[i].key, &kr, COL_ACCENT, DT_LEFT);
+
+                int lx = kr.right + Px(6);
+                RECT lr = { lx, y, rr.right - hintW - padR, y + rowH };
+                DrawTextCell(hdc, g_fontRow, g_termItems[i].label, &lr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+
+                RECT hnr = { rr.right - hintW - padR, y, rr.right - padR, y + rowH };
+                DrawTextCell(hdc, g_fontSub, g_termItems[i].hint, &hnr, COL_MUTED, DT_RIGHT);
+
+                y += stepY;
+            }
+
+            RECT fr = { Px(14), y + Px(6), w - Px(14), y + Px(24) };
+            DrawTextCell(hdc, g_fontSub, L"1-7 pick \u00B7 \u2191\u2193 Enter \u00B7 Esc hide", &fr, COL_MUTED, DT_LEFT);
+
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+            Rectangle(hdc, 0, 0, w, h);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+
+            BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- On-Demand Process Monitor Popup (CPU / RAM) ----------------
+static int IsProtectedProcess(DWORD pid, const wchar_t* name) {
+    if (pid == 0 || pid == 4 || pid == GetCurrentProcessId()) return 1;
+    static const wchar_t* PROT[] = {
+        L"csrss.exe", L"wininit.exe", L"lsass.exe", L"smss.exe",
+        L"services.exe", L"winlogon.exe", L"dwm.exe", L"omarchy-shell.exe",
+        L"System", L"System Idle Process", L"Registry"
+    };
+    for (int i = 0; i < (int)(sizeof(PROT) / sizeof(PROT[0])); i++) {
+        if (_wcsicmp(name, PROT[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static ULONGLONG FindPrevCpuTime(DWORD pid) {
+    if (!g_pmPrev) return 0;
+    for (int i = 0; i < g_pmPrevCount; i++) {
+        if (g_pmPrev[i].pid == pid) return g_pmPrev[i].cpuTime;
+    }
+    return 0;
+}
+
+static int CmpPmRowDesc(const void* a, const void* b) {
+    double va = ((const PmRow*)a)->value;
+    double vb = ((const PmRow*)b)->value;
+    if (vb > va) return 1;
+    if (vb < va) return -1;
+    return 0;
+}
+
+static void SampleProcMon(void) {
+    if (!g_pmVisible || !g_pmRows) return;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    // System time delta for CPU %
+    ULONGLONG sysTotalNow = 0;
+    ULONGLONG sysDelta = 0;
+    if (g_pmMode == 0) {
+        FILETIME ftIdle, ftKern, ftUser;
+        if (GetSystemTimes(&ftIdle, &ftKern, &ftUser)) {
+            ULARGE_INTEGER k, u;
+            k.LowPart = ftKern.dwLowDateTime; k.HighPart = ftKern.dwHighDateTime;
+            u.LowPart = ftUser.dwLowDateTime; u.HighPart = ftUser.dwHighDateTime;
+            sysTotalNow = k.QuadPart + u.QuadPart;
+            if (g_pmPrevSysTotal > 0 && sysTotalNow > g_pmPrevSysTotal) {
+                sysDelta = sysTotalNow - g_pmPrevSysTotal;
+            }
+        }
+    }
+
+    int cap = 512;
+    PmRow* all = (PmRow*)calloc(cap, sizeof(PmRow));
+    PmCpuPrev* nextPrev = (g_pmMode == 0) ? (PmCpuPrev*)calloc(cap, sizeof(PmCpuPrev)) : NULL;
+    int allCount = 0;
+    int nextPrevCount = 0;
+
+    if (all) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
+                if (allCount >= cap) {
+                    int newCap = cap * 2;
+                    PmRow* na = (PmRow*)realloc(all, newCap * sizeof(PmRow));
+                    if (!na) break;
+                    all = na;
+                    if (g_pmMode == 0 && nextPrev) {
+                        PmCpuPrev* np = (PmCpuPrev*)realloc(nextPrev, newCap * sizeof(PmCpuPrev));
+                        if (!np) break;
+                        nextPrev = np;
+                    }
+                    cap = newCap;
+                }
+
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+                if (!hp) hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!hp) continue;
+
+                double val = 0.0;
+                if (g_pmMode == 1) {
+                    PROCESS_MEMORY_COUNTERS pmc;
+                    ZeroMemory(&pmc, sizeof(pmc));
+                    pmc.cb = sizeof(pmc);
+                    if (K32GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) {
+                        val = (double)pmc.WorkingSetSize / (1024.0 * 1024.0);
+                    }
+                } else {
+                    FILETIME ftCreate, ftExit, ftKern, ftUser;
+                    if (GetProcessTimes(hp, &ftCreate, &ftExit, &ftKern, &ftUser)) {
+                        ULARGE_INTEGER k, u;
+                        k.LowPart = ftKern.dwLowDateTime; k.HighPart = ftKern.dwHighDateTime;
+                        u.LowPart = ftUser.dwLowDateTime; u.HighPart = ftUser.dwHighDateTime;
+                        ULONGLONG tot = k.QuadPart + u.QuadPart;
+                        if (nextPrev) {
+                            nextPrev[nextPrevCount].pid = pe.th32ProcessID;
+                            nextPrev[nextPrevCount].cpuTime = tot;
+                            nextPrevCount++;
+                        }
+                        if (sysDelta > 0) {
+                            ULONGLONG prev = FindPrevCpuTime(pe.th32ProcessID);
+                            if (prev > 0 && tot >= prev) {
+                                val = (double)(tot - prev) * 100.0 / (double)sysDelta;
+                                if (val > 100.0) val = 100.0;
+                            }
+                        } else {
+                            // First frame before delta: sort by cumulative CPU seconds
+                            val = (double)tot / 10000000.0;
+                        }
+                    }
+                }
+                CloseHandle(hp);
+
+                if (val > 0.0) {
+                    PmRow* r = &all[allCount++];
+                    r->pid = pe.th32ProcessID;
+                    lstrcpynW(r->name, pe.szExeFile, 64);
+                    // Strip trailing .exe for cleaner display
+                    wchar_t* dot = wcsrchr(r->name, L'.');
+                    if (dot && _wcsicmp(dot, L".exe") == 0) *dot = L'\0';
+                    r->value = val;
+                    r->isProtected = IsProtectedProcess(pe.th32ProcessID, pe.szExeFile);
+                    ZeroMemory(&r->killRect, sizeof(RECT));
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+
+        if (allCount > 1) qsort(all, allCount, sizeof(PmRow), CmpPmRowDesc);
+        g_pmRowCount = allCount < PM_MAX_ROWS ? allCount : PM_MAX_ROWS;
+        for (int i = 0; i < g_pmRowCount; i++) g_pmRows[i] = all[i];
+        free(all);
+    }
+    CloseHandle(snap);
+
+    if (g_pmMode == 0) {
+        if (g_pmPrev) free(g_pmPrev);
+        g_pmPrev = nextPrev;
+        g_pmPrevCount = nextPrevCount;
+        g_pmHasDelta = (sysDelta > 0) ? 1 : 0;
+        g_pmPrevSysTotal = sysTotalNow;
+    }
+
+    if (g_hwndProcMon) InvalidateRect(g_hwndProcMon, NULL, FALSE);
+}
+
+static void PositionProcMon(void) {
+    int w = Px(340);
+    int h = Px(44) + PM_MAX_ROWS * Px(30) + Px(26);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(12);
+    int y = wa.top + Px(6);
+    SetWindowPos(g_hwndProcMon, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+static void ShowProcMon(int mode) {
+    // Switching mode while already open resets CPU baseline cleanly
+    if (g_pmVisible && g_pmMode == mode) {
+        HideProcMon();
+        return;
+    }
+    if (g_pmPrev) { free(g_pmPrev); g_pmPrev = NULL; }
+    g_pmPrevCount = 0;
+    g_pmPrevSysTotal = 0;
+    g_pmHasDelta = 0;
+    g_pmHoverRow = -1;
+    g_pmHoverKill = -1;
+    g_pmMode = mode;
+    g_pmRowCount = 0;
+    if (!g_pmRows) g_pmRows = (PmRow*)calloc(PM_MAX_ROWS, sizeof(PmRow));
+    g_pmVisible = 1;
+
+    PositionProcMon();
+    SampleProcMon();
+    // Run timer ONLY while popup is visible!
+    SetTimer(g_hwndProcMon, TIMER_PROCMON, 1500, NULL);
+    ShowWindow(g_hwndProcMon, SW_SHOW);
+    SetForegroundWindow(g_hwndProcMon);
+    SetFocus(g_hwndProcMon);
+    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+}
+
+static void HideProcMon(void) {
+    if (!g_pmVisible) return;
+    g_pmVisible = 0;
+    KillTimer(g_hwndProcMon, TIMER_PROCMON);
+    ShowWindow(g_hwndProcMon, SW_HIDE);
+    // Free all snapshot buffers immediately: 0% CPU and 0 extra bytes when closed!
+    if (g_pmPrev) { free(g_pmPrev); g_pmPrev = NULL; }
+    if (g_pmRows) { free(g_pmRows); g_pmRows = NULL; }
+    g_pmPrevCount = 0;
+    g_pmRowCount = 0;
+    g_pmPrevSysTotal = 0;
+    g_pmHasDelta = 0;
+    g_pmHoverRow = -1;
+    g_pmHoverKill = -1;
+    if (g_hwndBar) InvalidateRect(g_hwndBar, NULL, FALSE);
+    TrimWorkingSet();
+}
+
+static void ToggleProcMon(int mode) {
+    if (g_pmVisible && g_pmMode == mode) HideProcMon();
+    else ShowProcMon(mode);
+}
+
+static LRESULT CALLBACK ProcMonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_TIMER:
+            if (wp == TIMER_PROCMON && g_pmVisible) {
+                SampleProcMon();
+            }
+            return 0;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_pmVisible) HideProcMon();
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { HideProcMon(); return 0; }
+            if (wp == VK_TAB) { ShowProcMon(g_pmMode == 0 ? 1 : 0); return 0; }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            int hovRow = -1, hovKill = -1;
+            int onTab = PtInRect(&g_pmRcTabCpu, pt) || PtInRect(&g_pmRcTabMem, pt);
+            if (g_pmRows) {
+                for (int i = 0; i < g_pmRowCount; i++) {
+                    if (!g_pmRows[i].isProtected && PtInRect(&g_pmRows[i].killRect, pt)) {
+                        hovKill = i;
+                        hovRow = i;
+                        break;
+                    }
+                }
+            }
+            if (hovKill < 0) {
+                int idx = (pt.y - Px(42)) / Px(30);
+                if (idx >= 0 && idx < g_pmRowCount) hovRow = idx;
+            }
+            if (hovRow != g_pmHoverRow || hovKill != g_pmHoverKill) {
+                g_pmHoverRow = hovRow;
+                g_pmHoverKill = hovKill;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            SetCursor(LoadCursorW(NULL, (onTab || hovKill >= 0) ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&g_pmRcTabCpu, pt)) { ShowProcMon(0); return 0; }
+            if (PtInRect(&g_pmRcTabMem, pt)) { ShowProcMon(1); return 0; }
+            if (g_pmRows) {
+                for (int i = 0; i < g_pmRowCount; i++) {
+                    if (!g_pmRows[i].isProtected && PtInRect(&g_pmRows[i].killRect, pt)) {
+                        DWORD pid = g_pmRows[i].pid;
+                        HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                        if (hp) {
+                            TerminateProcess(hp, 1);
+                            CloseHandle(hp);
+                        }
+                        Sleep(60);
+                        SampleProcMon();
+                        return 0;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right, h = rc.bottom;
+            HDC hdc = CreateCompatibleDC(hdcOut);
+            HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+            HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+            FillRect(hdc, &rc, g_brBg);
+
+            // Header title
+            const wchar_t* title = (g_pmMode == 1) ? L"TOP MEMORY" : (g_pmHasDelta ? L"TOP CPU" : L"TOP CPU (sampling...)");
+            RECT hr = { Px(12), Px(8), w - Px(112), Px(34) };
+            DrawTextCell(hdc, g_fontHead, title, &hr, COL_ACCENT, DT_LEFT);
+
+            // Compact tab toggles [RAM] [CPU]
+            int tabW = Px(44), tabH = Px(22), tabY = Px(10);
+            g_pmRcTabCpu.right = w - Px(10); g_pmRcTabCpu.left = g_pmRcTabCpu.right - tabW;
+            g_pmRcTabCpu.top = tabY; g_pmRcTabCpu.bottom = tabY + tabH;
+            g_pmRcTabMem.right = g_pmRcTabCpu.left - Px(4); g_pmRcTabMem.left = g_pmRcTabMem.right - tabW;
+            g_pmRcTabMem.top = tabY; g_pmRcTabMem.bottom = tabY + tabH;
+
+            FillRect(hdc, &g_pmRcTabMem, g_pmMode == 1 ? g_brSel : g_brCard);
+            DrawTextCell(hdc, g_fontSub, L"RAM", &g_pmRcTabMem, g_pmMode == 1 ? COL_CYAN : COL_MUTED2, DT_CENTER);
+            FillRect(hdc, &g_pmRcTabCpu, g_pmMode == 0 ? g_brSel : g_brCard);
+            DrawTextCell(hdc, g_fontSub, L"CPU", &g_pmRcTabCpu, g_pmMode == 0 ? COL_CYAN : COL_MUTED2, DT_CENTER);
+
+            // Rows
+            int y = Px(42);
+            int rowH = Px(28);
+            int stepY = Px(30);
+            int killW = Px(24);
+            int valW = Px(74);
+
+            for (int i = 0; i < g_pmRowCount && g_pmRows; i++) {
+                PmRow* r = &g_pmRows[i];
+                RECT rr = { Px(10), y, w - Px(10), y + rowH };
+                FillRect(hdc, &rr, (i == g_pmHoverRow) ? g_brHover : g_brCard);
+
+                // Kill '×' hit rect on right
+                RECT kr = { rr.right - killW - Px(2), y, rr.right - Px(2), y + rowH };
+                r->killRect = kr;
+                if (!r->isProtected) {
+                    DrawTextCell(hdc, g_fontRowBold, L"\u00D7", &kr, (i == g_pmHoverKill) ? COL_CRIT : COL_MUTED, DT_CENTER);
+                }
+
+                // Rank number
+                wchar_t rk[8];
+                wsprintfW(rk, L"%d", i + 1);
+                RECT rkr = { rr.left + Px(8), y, rr.left + Px(26), y + rowH };
+                DrawTextCell(hdc, g_fontSub, rk, &rkr, COL_MUTED, DT_LEFT);
+
+                // Value (MB or %)
+                wchar_t vt[32];
+                if (g_pmMode == 1) swprintf(vt, 32, L"%.0f MB", r->value);
+                else if (g_pmHasDelta) swprintf(vt, 32, L"%.1f%%", r->value);
+                else swprintf(vt, 32, L"%.0fs", r->value);
+                RECT vr = { kr.left - valW - Px(4), y, kr.left - Px(4), y + rowH };
+                DrawTextCell(hdc, g_fontBar, vt, &vr, (g_pmMode == 0 && g_pmHasDelta && r->value >= 25.0) ? COL_CRIT : COL_CYAN, DT_RIGHT);
+
+                // Process name
+                RECT nr = { rkr.right + Px(4), y, vr.left - Px(6), y + rowH };
+                DrawTextCell(hdc, g_fontRow, r->name, &nr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+
+                y += stepY;
+            }
+
+            // Footer
+            RECT fr = { Px(12), h - Px(22), w - Px(12), h - Px(4) };
+            DrawTextCell(hdc, g_fontSub, L"\u00D7 end task \u00B7 Tab switch \u00B7 Esc close", &fr, COL_MUTED, DT_LEFT);
+
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+            Rectangle(hdc, 0, 0, w, h);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+
+            BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static DWORD WINAPI EventThreadProc(LPVOID param) {
+    (void)param;
+    HANDLE handles[11] = {
+        g_evCtrlToggle, g_evExposeToggle, g_evTermToggle, g_evStop,
+        g_evCtrlPage[0], g_evCtrlPage[1], g_evCtrlPage[2],
+        g_evCtrlPage[3], g_evCtrlPage[4], g_evCtrlPage[5], g_evCtrlPage[6]
+    };
+    while (InterlockedCompareExchange(&g_running, 0, 0)) {
+        DWORD res = WaitForMultipleObjects(11, handles, FALSE, INFINITE);
+        if (res == WAIT_OBJECT_0) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_CTRL, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 1) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_EXPOSE, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 2) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_TERM, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 3) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_QUIT, 0, 0);
+            break;
+        } else if (res >= WAIT_OBJECT_0 + 4 && res <= WAIT_OBJECT_0 + 10) {
+            int pg = (int)(res - (WAIT_OBJECT_0 + 4));
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_OPEN_CTRL_PAGE, (WPARAM)pg, 0);
+        } else {
+            break;
+        }
+    }
+    return 0;
+}
+
+static void QuitAll(void) {
+    if (!InterlockedExchange(&g_running, 0)) return;
+    if (g_hwndBar) {
+        RemoveTrayIcon(g_hwndBar);
+        UnregisterAppBar(g_hwndBar);
+    }
+    EnterCriticalSection(&g_wsSockLock);
+    if (g_wsSock != INVALID_SOCKET) {
+        closesocket(g_wsSock);
+        g_wsSock = INVALID_SOCKET;
+    }
+    LeaveCriticalSection(&g_wsSockLock);
+    if (g_evStop) SetEvent(g_evStop);
+    if (g_evExtRefresh) SetEvent(g_evExtRefresh);
+    if (g_hwndCtrl) DestroyWindow(g_hwndCtrl);
+    if (g_hwndExpose) DestroyWindow(g_hwndExpose);
+    if (g_hwndTerm) DestroyWindow(g_hwndTerm);
+    if (g_hwndProcMon) DestroyWindow(g_hwndProcMon);
+    if (g_hwndBar) DestroyWindow(g_hwndBar);
+    if (g_pmPrev) { free(g_pmPrev); g_pmPrev = NULL; }
+    if (g_pmRows) { free(g_pmRows); g_pmRows = NULL; }
+}
+
+static void InitGdiResources(void) {
+    HDC hdc = GetDC(NULL);
+    int dpiX = GetDeviceCaps(hdc, LOGPIXELSX);
+    g_dpiScale = (dpiX > 96) ? ((double)dpiX / 96.0) : 1.0;
+    ReleaseDC(NULL, hdc);
+
+    g_barHeight = Px(24);
+
+    g_fontBar     = CreateFontW(-MulDiv(9,  dpiX, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+    g_fontIcon    = CreateFontW(-MulDiv(9,  dpiX, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Symbol");
+    g_fontHead    = CreateFontW(-MulDiv(10, dpiX, 72), 0, 0, 0, FW_BOLD,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fontRow     = CreateFontW(-MulDiv(9,  dpiX, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fontRowBold = CreateFontW(-MulDiv(9,  dpiX, 72), 0, 0, 0, FW_BOLD,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fontSub     = CreateFontW(-MulDiv(8,  dpiX, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fontFilter  = CreateFontW(-MulDiv(10, dpiX, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+    g_brBg    = CreateSolidBrush(COL_BG);
+    g_brCard  = CreateSolidBrush(COL_CARD);
+    g_brHover = CreateSolidBrush(COL_HOVER);
+    g_brSel   = CreateSolidBrush(COL_SEL);
+    g_penBorder = CreatePen(PS_SOLID, 1, COL_BORDER);
+    g_penAccent = CreatePen(PS_SOLID, Px(2), COL_ACCENT);
+}
+
+static void FreeGdiResources(void) {
+    if (g_fontBar) DeleteObject(g_fontBar);
+    if (g_fontIcon) DeleteObject(g_fontIcon);
+    if (g_fontHead) DeleteObject(g_fontHead);
+    if (g_fontRow) DeleteObject(g_fontRow);
+    if (g_fontRowBold) DeleteObject(g_fontRowBold);
+    if (g_fontSub) DeleteObject(g_fontSub);
+    if (g_fontFilter) DeleteObject(g_fontFilter);
+    if (g_brBg) DeleteObject(g_brBg);
+    if (g_brCard) DeleteObject(g_brCard);
+    if (g_brHover) DeleteObject(g_brHover);
+    if (g_brSel) DeleteObject(g_brSel);
+    if (g_penBorder) DeleteObject(g_penBorder);
+    if (g_penAccent) DeleteObject(g_penAccent);
+    for (int i = 0; i < g_iconCacheCount; i++) {
+        if (g_iconCache[i].hIcon) DestroyIcon(g_iconCache[i].hIcon);
+    }
+}
+
+static int SignalNamedEvent(const wchar_t* name) {
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    if (ev) { SetEvent(ev); CloseHandle(ev); return 1; }
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
+    (void)hPrev; (void)lpCmd; (void)nShow;
+    g_hInst = hInst;
+
+    GetModuleFileNameW(NULL, g_configDir, MAX_PATH);
+    wchar_t* slash = wcsrchr(g_configDir, L'\\');
+    if (slash) *slash = L'\0';
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int optToggleCtrl = 0, optToggleExp = 0, optToggleTerm = 0, optStop = 0, optStatus = 0;
+    int optOpenCtrlPage = -1;
+    if (argv) {
+        for (int i = 1; i < argc; i++) {
+            if (_wcsicmp(argv[i], L"--toggle-control") == 0 || _wcsicmp(argv[i], L"--toggle") == 0) optToggleCtrl = 1;
+            else if (_wcsicmp(argv[i], L"--toggle-expose") == 0) optToggleExp = 1;
+            else if (_wcsicmp(argv[i], L"--toggle-term") == 0) optToggleTerm = 1;
+            else if (_wcsicmp(argv[i], L"--open-control") == 0 && i + 1 < argc) {
+                optOpenCtrlPage = _wtoi(argv[i + 1]);
+                if (optOpenCtrlPage < 0 || optOpenCtrlPage > 6) optOpenCtrlPage = 0;
+                i++;
+            }
+            else if (_wcsicmp(argv[i], L"--toggle-transparency") == 0) {
+                int pct = 92;
+                if (i + 1 < argc) { int p = _wtoi(argv[i + 1]); if (p >= 40 && p <= 100) pct = p; }
+                ToggleActiveWindowTransparency(pct);
+                LocalFree(argv);
+                return 0;
+            }
+            else if (_wcsicmp(argv[i], L"--toggle-taskbar") == 0) {
+                ToggleTaskbarVisibility();
+                LocalFree(argv);
+                return 0;
+            }
+            else if (_wcsicmp(argv[i], L"--launch-term") == 0 && i + 1 < argc) {
+                LaunchTermProfile(argv[i + 1]);
+                LocalFree(argv);
+                return 0;
+            }
+            else if (_wcsicmp(argv[i], L"--stop") == 0) optStop = 1;
+            else if (_wcsicmp(argv[i], L"--status") == 0) optStatus = 1;
+            else if (_wcsicmp(argv[i], L"--run-hidden") == 0 && i + 1 < argc) {
+                wchar_t sp[MAX_PATH];
+                if (argv[i + 1][0] == L'\\' || (argv[i + 1][0] && argv[i + 1][1] == L':'))
+                    lstrcpynW(sp, argv[i + 1], MAX_PATH);
+                else
+                    wsprintfW(sp, L"%s\\%s", g_configDir, argv[i + 1]);
+                wchar_t psArgs[1024];
+                wsprintfW(psArgs, L"-NoProfile -ExecutionPolicy Bypass -File \"%s\"", sp);
+                for (int j = i + 2; j < argc; j++) {
+                    int cur = lstrlenW(psArgs);
+                    if (cur + lstrlenW(argv[j]) + 8 < 1024)
+                        wsprintfW(psArgs + cur, L" \"%s\"", argv[j]);
+                }
+                LaunchHidden(L"powershell.exe", psArgs);
+                LocalFree(argv);
+                return 0;
+            }
+        }
+        LocalFree(argv);
+    }
+
+    if (optStatus) {
+        HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, EV_CTRL_TOGGLE);
+        if (ev) { CloseHandle(ev); return 0; }
+        return 1;
+    }
+    if (optStop) {
+        SignalNamedEvent(EV_CTRL_STOP);
+        return 0;
+    }
+    if (optToggleCtrl && SignalNamedEvent(EV_CTRL_TOGGLE)) return 0;
+    if (optOpenCtrlPage >= 0 && SignalNamedEvent(g_evCtrlPageNames[optOpenCtrlPage])) return 0;
+    if (optToggleExp && SignalNamedEvent(EV_EXPOSE_TOGGLE)) return 0;
+    if (optToggleTerm && SignalNamedEvent(EV_TERM_TOGGLE)) return 0;
+
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+    if (!hMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (optToggleExp) SignalNamedEvent(EV_EXPOSE_TOGGLE);
+        else if (optToggleTerm) SignalNamedEvent(EV_TERM_TOGGLE);
+        else if (optOpenCtrlPage >= 0) SignalNamedEvent(g_evCtrlPageNames[optOpenCtrlPage]);
+        else if (optToggleCtrl) SignalNamedEvent(EV_CTRL_TOGGLE);
+        if (hMutex) CloseHandle(hMutex);
+        return 0;
+    }
+
+    SetProcessDPIAware();
+    InitializeCriticalSection(&g_stateLock);
+    InitializeCriticalSection(&g_wsSockLock);
+    InitializeCriticalSection(&g_expLock);
+    InitializeCriticalSection(&g_extLock);
+
+    InitGdiResources();
+    UpdateSystemStats();
+    LoadShellState();
+    LoadBarExtensions();
+
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_evCtrlToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_TOGGLE);
+    g_evExposeToggle = CreateEventW(NULL, FALSE, FALSE, EV_EXPOSE_TOGGLE);
+    g_evTermToggle   = CreateEventW(NULL, FALSE, FALSE, EV_TERM_TOGGLE);
+    g_evStop         = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_STOP);
+    g_evExtRefresh   = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int i = 0; i < 7; i++) {
+        g_evCtrlPage[i] = CreateEventW(NULL, FALSE, FALSE, g_evCtrlPageNames[i]);
+    }
+
+    // Register window classes
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+
+    wc.lpfnWndProc = TopBarProc;
+    wc.lpszClassName = L"OmarchyTopBarWnd";
+    wc.hbrBackground = NULL;
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = ControlProc;
+    wc.lpszClassName = L"OmarchyControlWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = ExposeProc;
+    wc.lpszClassName = L"OmarchyExposeWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = TermProc;
+    wc.lpszClassName = L"OmarchyTermWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = ProcMonProc;
+    wc.lpszClassName = L"OmarchyProcMonWnd";
+    RegisterClassExW(&wc);
+
+    // Create TopBar
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    g_hwndBar = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"OmarchyTopBarWnd", L"TopBar",
+        WS_POPUP | WS_VISIBLE,
+        0, 0, sw, g_barHeight,
+        NULL, NULL, hInst, NULL);
+
+    // Create Control popup (hidden)
+    g_hwndCtrl = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyControlWnd", L"T480s Control",
+        WS_POPUP,
+        0, 0, Px(340), Px(340),
+        NULL, NULL, hInst, NULL);
+
+    // Create Expose overlay (hidden)
+    g_hwndExpose = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyExposeWnd", L"Expose",
+        WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, Px(460), Px(500),
+        NULL, NULL, hInst, NULL);
+
+    // Create Terminal Switcher popup (hidden)
+    g_hwndTerm = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyTermWnd", L"Terminal Switcher",
+        WS_POPUP,
+        0, 0, Px(340), Px(300),
+        NULL, NULL, hInst, NULL);
+
+    // Create Process Monitor popup (hidden, 0 overhead when closed)
+    g_hwndProcMon = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyProcMonWnd", L"Process Monitor",
+        WS_POPUP,
+        0, 0, Px(340), Px(370),
+        NULL, NULL, hInst, NULL);
+
+    AddTrayIcon(g_hwndBar);
+
+    g_evThread = CreateThread(NULL, 0, EventThreadProc, NULL, 0, NULL);
+    g_wsThread = CreateThread(NULL, 0, WsThreadProc, NULL, 0, NULL);
+    if (g_extCount > 0) {
+        g_extThread = CreateThread(NULL, 0, ExtThreadProc, NULL, 0, NULL);
+    }
+
+    if (optToggleCtrl) ShowControl();
+    else if (optToggleExp) ShowExpose(0);
+    else if (optToggleTerm) ShowTermSwitcher();
+
+    TrimWorkingSet();
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    InterlockedExchange(&g_running, 0);
+    if (g_evStop) SetEvent(g_evStop);
+    if (g_evExtRefresh) SetEvent(g_evExtRefresh);
+    if (g_evThread) { WaitForSingleObject(g_evThread, 500); CloseHandle(g_evThread); }
+    if (g_wsThread) { WaitForSingleObject(g_wsThread, 500); CloseHandle(g_wsThread); }
+    if (g_extThread) { WaitForSingleObject(g_extThread, 500); CloseHandle(g_extThread); }
+
+    if (g_evCtrlToggle) CloseHandle(g_evCtrlToggle);
+    if (g_evExposeToggle) CloseHandle(g_evExposeToggle);
+    if (g_evTermToggle) CloseHandle(g_evTermToggle);
+    if (g_evStop) CloseHandle(g_evStop);
+    if (g_evExtRefresh) CloseHandle(g_evExtRefresh);
+    for (int i = 0; i < 7; i++) {
+        if (g_evCtrlPage[i]) CloseHandle(g_evCtrlPage[i]);
+    }
+
+    FreeGdiResources();
+    DeleteCriticalSection(&g_stateLock);
+    DeleteCriticalSection(&g_wsSockLock);
+    DeleteCriticalSection(&g_expLock);
+    DeleteCriticalSection(&g_extLock);
+    CloseHandle(hMutex);
+    return 0;
+}

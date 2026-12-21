@@ -1,0 +1,65 @@
+# alias	winget_id	wsl_pkg	notes
+# Format: tab-separated columns. Use "-" when a side has no equivalent package.
+# Derived from packages/common.txt, packages/x86_64.txt and apps.txt.
+
+# Window manager, bar, launcher & terminal
+glazewm	glzr-io.glazewm	-	GlazeWM tiling window manager
+zebar	glzr-io.zebar	-	Zebar status bar for GlazeWM
+flow-launcher	Flow-Launcher.Flow-Launcher	-	App launcher (fuzzel-like)
+terminal	Microsoft.WindowsTerminal	-	Windows Terminal
+pwsh	Microsoft.PowerShell	-	PowerShell 7
+
+# Core CLI & dev tools
+git	Git.Git	git	Git SCM
+gh	GitHub.cli	gh	GitHub CLI
+git-lfs	GitHub.GitLFS	git-lfs	Git Large File Storage
+neovim	Neovim.Neovim	neovim	Neovim editor
+vim	vim.vim	vim	Vim editor
+ripgrep	BurntSushi.ripgrep.MSVC	ripgrep	Fast grep
+bat	sharkdp.bat	bat	Better cat
+jq	jqlang.jq	jq	JSON processor
+btop	aristocratos.btop4win	btop	Resource monitor
+cmake	Kitware.CMake	cmake	CMake build tool
+meson	mesonbuild.meson	meson	Meson build tool
+ninja	Ninja-build.Ninja	ninja-build	Ninja build tool
+python	Python.Python.3.12	python3	Python 3
+nodejs	OpenJS.NodeJS.LTS	nodejs	Node.js LTS (for AI CLIs)
+r	RProject.R	r-base	R language
+maven	Apache.Maven	maven	Apache Maven
+7zip	7zip.7zip	p7zip-full	Archive manager
+starship	Starship.Starship	starship	Shell prompt
+
+# Linux-first / WSL tools (no native winget needed or preferred in WSL)
+fish	-	fish	Fish shell (WSL)
+tmux	-	tmux	Terminal multiplexer (WSL)
+rsync	-	rsync	File sync (WSL)
+nmap	Insecure.Nmap	nmap	Network scanner
+tcpdump	-	tcpdump	Packet capture (WSL)
+netcat	-	netcat-openbsd	Netcat (WSL)
+openssh	-	openssh-client	OpenSSH client
+sshpass	-	sshpass	Non-interactive SSH password helper (WSL)
+socat	-	socat	Multipurpose relay (WSL)
+parallel	-	parallel	GNU parallel (WSL)
+perf	-	linux-perf	Linux perf (WSL)
+openocd	-	openocd	On-chip debugger (WSL)
+inotify-tools	-	inotify-tools	Filesystem watcher (WSL)
+pkgconf	-	pkgconf	pkg-config helper (WSL)
+ddcutil	-	ddcutil	Monitor DDC/CI control (WSL/Linux only)
+
+# Desktop & engineering apps from apps.txt
+vscode	Microsoft.VisualStudioCode	-	Visual Studio Code
+zed	ZedIndustries.Zed	-	Zed editor
+imhex	WerWolv.ImHex	-	ImHex hex editor
+arduino-ide	ArduinoSA.IDE.stable	-	Arduino IDE
+betterbird	Betterbird.Betterbird	-	Betterbird mail client
+wireshark	WiresharkFoundation.Wireshark	wireshark	Wireshark packet analyzer
+ghidra	-	ghidra	Ghidra SRE (install via winget/zip or WSL)
+1password	AgileBits.1Password	-	1Password password manager
+blender	BlenderFoundation.Blender	blender	Blender 3D
+steam	Valve.Steam	-	Steam
+prismlauncher	PrismLauncher.PrismLauncher	-	Prism Launcher (Minecraft)
+spotify	Spotify.Spotify	-	Spotify client (Spotifast alternative on Windows)
+
+# ThinkPad T480s lightweight hardware tools (replaces bloated Commercial Vantage)
+throttlestop	TechPowerUp.ThrottleStop	-	CPU power/thermal limit control (equiv. to throttled)
+tpfancontrol	-	-	TPFanControl2 EC fan control (download release zip from github.com/Shuzhengz/TPFanCtrl2)

@@ -1,0 +1,10 @@
+# Cloudflare 1.1.1.1 / WARP TopBar extension
+# Polled asynchronously on a background thread (zero extra daemon).
+name=cloudflare-warp
+label=1.1.1.1
+interval_sec=5
+status_cmd=cmd.exe /d /c if exist "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" ("C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status 2>nul) else (echo N/A)
+click_cmd=cmd.exe /d /c if exist "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" (("C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status 2>nul | findstr /i /c:": Connected" >nul) && "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" disconnect || "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" connect)
+on_match=: Connected
+color_on=#7dcfff
+color_off=#565f89
