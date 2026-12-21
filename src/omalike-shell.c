@@ -12,6 +12,10 @@
 #include <powrprof.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#define COBJMACROS
+#include <objbase.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +39,7 @@
 #define WM_APP_QUIT            (WM_APP + 48)
 #define WM_APP_TOGGLE_TERM     (WM_APP + 49)
 #define WM_APP_OPEN_CTRL_PAGE  (WM_APP + 50)
+#define WM_APP_NET_UPDATED     (WM_APP + 51)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
@@ -82,6 +87,7 @@ static HWND g_hwndCtrl = NULL;
 static HWND g_hwndExpose = NULL;
 static HWND g_hwndTerm = NULL;
 static HWND g_hwndProcMon = NULL;
+static HWND g_hwndQuick = NULL;
 static HWND g_hwndExpFilter = NULL;
 static HWND g_hwndExpList = NULL;
 static UINT g_msgTaskbarCreated = 0;
@@ -116,6 +122,7 @@ static BackBuf g_bbCtrl = {0};
 static BackBuf g_bbExp = {0};
 static BackBuf g_bbTerm = {0};
 static BackBuf g_bbPm = {0};
+static BackBuf g_bbQuick = {0};
 
 static HDC BackBufEnsure(BackBuf* bb, HDC hdcRef, int w, int h) {
     if (w <= 0 || h <= 0) return NULL;
@@ -259,9 +266,11 @@ static int g_appBarReg = 0;
 static int g_barHeight = 24;
 
 static RECT g_rcMenu, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat;
+static RECT g_rcStrip, g_rcMediaPrev, g_rcMediaPlay, g_rcMediaNext, g_rcTopVol, g_rcTopNet;
 static char g_hoverId[48] = "";
 enum {
-    HOV_NONE = 0, HOV_MENU, HOV_APPS, HOV_CPU, HOV_MEM, HOV_BAT, HOV_FOCUS, HOV_CTRL, HOV_WS, HOV_EXT
+    HOV_NONE = 0, HOV_MENU, HOV_APPS, HOV_CPU, HOV_MEM, HOV_BAT, HOV_FOCUS, HOV_CTRL, HOV_WS, HOV_EXT,
+    HOV_MEDIA_PREV, HOV_MEDIA_PLAY, HOV_MEDIA_NEXT, HOV_VOL, HOV_NET
 };
 static int g_hoverKind = HOV_NONE;
 static int g_hoverIdx = -1;
@@ -281,6 +290,38 @@ static int g_prevMemTenths = -1;
 static int g_prevClockSec = -1;
 static int g_prevClockMin = -1;
 static int g_prevClockHr = -1;
+
+// Native Core Audio / Media / Network + Cloudflare WARP strip state
+static const GUID K_CLSID_MMDeviceEnumerator = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
+static const GUID K_IID_IMMDeviceEnumerator  = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+static const GUID K_IID_IAudioEndpointVolume = { 0x5CDF2C82, 0x841E, 0x4546, { 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A } };
+
+static int g_comInited = 0;
+static IAudioEndpointVolume* g_pEndpointVol = NULL;
+static int g_volPct = -1;
+static int g_volMuted = 0;
+static int g_prevVolPct = -2;
+static int g_prevVolMuted = -1;
+static wchar_t g_volTxt[16] = L"VOL --";
+static int g_volTxtW = 0;
+
+// Network / Cloudflare WARP state (updated on demand by one-shot worker thread, 0 idle polling)
+static CRITICAL_SECTION g_netLock;
+static int g_netKind = 0; // 0 = Offline, 1 = Wi-Fi, 2 = Ethernet
+static wchar_t g_netName[64] = L"Checking...";
+static int g_warpInstalled = 0;
+static int g_warpState = 0; // 0 = Unknown, 1 = Disconnected, 2 = Connected
+static volatile LONG g_warpBusy = 0;
+static volatile LONG g_netRefreshing = 0;
+static wchar_t g_netLabelTxt[24] = L"WARP";
+static int g_netTxtW = 0;
+static wchar_t g_netLastLabel[24] = L"";
+
+// Quick flyout popup state (0 background timer when closed)
+static int g_quickVisible = 0;
+static int g_quickDragVol = 0;
+static int g_quickHover = 0;
+static RECT g_qRcSlider, g_qRcMute, g_qRcPrev, g_qRcPlay, g_qRcNext, g_qRcWarp, g_qRcNetSet;
 
 // On-demand Process Monitor popup (0 background work when closed!)
 #define PM_MAX_ROWS 10
@@ -1709,6 +1750,376 @@ static DWORD WINAPI WsThreadProc(LPVOID param) {
     return 0;
 }
 
+// ---------------- Native Core Audio, Media Keys & Network / WARP ----------------
+static void AudioFreeEndpoint(void) {
+    if (g_pEndpointVol) {
+        IAudioEndpointVolume_Release(g_pEndpointVol);
+        g_pEndpointVol = NULL;
+    }
+}
+
+static IAudioEndpointVolume* AudioEnsureEndpoint(void) {
+    if (g_pEndpointVol) return g_pEndpointVol;
+    if (!g_comInited) {
+        HRESULT hri = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(hri) || hri == RPC_E_CHANGED_MODE) g_comInited = 1;
+        else return NULL;
+    }
+    IMMDeviceEnumerator* pEnum = NULL;
+    HRESULT hr = CoCreateInstance(&K_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &K_IID_IMMDeviceEnumerator, (void**)&pEnum);
+    if (FAILED(hr) || !pEnum) return NULL;
+    IMMDevice* pDev = NULL;
+    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(pEnum, eRender, eMultimedia, &pDev);
+    IMMDeviceEnumerator_Release(pEnum);
+    if (FAILED(hr) || !pDev) return NULL;
+    IAudioEndpointVolume* pVol = NULL;
+    hr = IMMDevice_Activate(pDev, &K_IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void**)&pVol);
+    IMMDevice_Release(pDev);
+    if (FAILED(hr) || !pVol) return NULL;
+    g_pEndpointVol = pVol;
+    return g_pEndpointVol;
+}
+
+static void AudioFormatCached(void) {
+    if (g_volPct != g_prevVolPct || g_volMuted != g_prevVolMuted) {
+        g_prevVolPct = g_volPct;
+        g_prevVolMuted = g_volMuted;
+        if (g_volPct < 0) {
+            lstrcpyW(g_volTxt, L"VOL --");
+        } else if (g_volMuted) {
+            lstrcpyW(g_volTxt, L"MUTE");
+        } else {
+            wsprintfW(g_volTxt, L"VOL %d%%", g_volPct);
+        }
+        g_volTxtW = 0;
+        g_barDirty = 1;
+    }
+}
+
+static void AudioRefreshState(void) {
+    IAudioEndpointVolume* pVol = AudioEnsureEndpoint();
+    if (!pVol) {
+        g_volPct = -1;
+        g_volMuted = 0;
+        AudioFormatCached();
+        return;
+    }
+    float level = 0.0f;
+    BOOL muted = FALSE;
+    HRESULT hr1 = IAudioEndpointVolume_GetMasterVolumeLevelScalar(pVol, &level);
+    HRESULT hr2 = IAudioEndpointVolume_GetMute(pVol, &muted);
+    if (FAILED(hr1) || FAILED(hr2)) {
+        AudioFreeEndpoint();
+        pVol = AudioEnsureEndpoint();
+        if (!pVol) {
+            g_volPct = -1;
+            g_volMuted = 0;
+            AudioFormatCached();
+            return;
+        }
+        hr1 = IAudioEndpointVolume_GetMasterVolumeLevelScalar(pVol, &level);
+        hr2 = IAudioEndpointVolume_GetMute(pVol, &muted);
+        if (FAILED(hr1) || FAILED(hr2)) {
+            g_volPct = -1;
+            g_volMuted = 0;
+            AudioFormatCached();
+            return;
+        }
+    }
+    int pct = (int)(level * 100.0f + 0.5f);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g_volPct = pct;
+    g_volMuted = muted ? 1 : 0;
+    AudioFormatCached();
+}
+
+static void AudioSetVolumePct(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    IAudioEndpointVolume* pVol = AudioEnsureEndpoint();
+    if (!pVol) return;
+    if (SUCCEEDED(IAudioEndpointVolume_SetMasterVolumeLevelScalar(pVol, (float)pct / 100.0f, NULL))) {
+        g_volPct = pct;
+        if (pct > 0 && g_volMuted) {
+            IAudioEndpointVolume_SetMute(pVol, FALSE, NULL);
+            g_volMuted = 0;
+        }
+        AudioFormatCached();
+        InvalidateTopBar();
+        if (g_quickVisible && g_hwndQuick) InvalidateRect(g_hwndQuick, NULL, FALSE);
+    }
+}
+
+static void AudioStepVolume(int deltaPct) {
+    if (g_volPct < 0) AudioRefreshState();
+    int cur = (g_volPct < 0) ? 0 : g_volPct;
+    AudioSetVolumePct(cur + deltaPct);
+}
+
+static void AudioToggleMute(void) {
+    IAudioEndpointVolume* pVol = AudioEnsureEndpoint();
+    if (!pVol) return;
+    BOOL muted = FALSE;
+    if (FAILED(IAudioEndpointVolume_GetMute(pVol, &muted))) return;
+    BOOL next = muted ? FALSE : TRUE;
+    if (SUCCEEDED(IAudioEndpointVolume_SetMute(pVol, next, NULL))) {
+        g_volMuted = next ? 1 : 0;
+        AudioFormatCached();
+        InvalidateTopBar();
+        if (g_quickVisible && g_hwndQuick) InvalidateRect(g_hwndQuick, NULL, FALSE);
+    }
+}
+
+static void SendMediaKey(WORD vk) {
+    INPUT in[2];
+    ZeroMemory(in, sizeof(in));
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = vk;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+// Minimal ABI-compatible subset of IP_ADAPTER_ADDRESSES for dynamic iphlpapi.dll loading
+typedef struct _MIN_AA {
+    union {
+        ULONGLONG Alignment;
+        struct { ULONG Length; DWORD IfIndex; };
+    };
+    struct _MIN_AA* Next;
+    PCHAR AdapterName;
+    void* FirstUnicastAddress;
+    void* FirstAnycastAddress;
+    void* FirstMulticastAddress;
+    void* FirstDnsServerAddress;
+    PWCHAR DnsSuffix;
+    PWCHAR Description;
+    PWCHAR FriendlyName;
+    BYTE PhysicalAddress[8];
+    DWORD PhysicalAddressLength;
+    DWORD Flags;
+    DWORD Mtu;
+    DWORD IfType;
+    DWORD OperStatus;
+} MIN_AA;
+
+typedef ULONG (WINAPI *PFN_GetAdaptersAddresses)(ULONG, ULONG, PVOID, PVOID, PULONG);
+
+static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap) {
+    *outKind = 0;
+    lstrcpynW(outName, L"Offline", outNameCap);
+
+    HMODULE hIp = LoadLibraryW(L"iphlpapi.dll");
+    if (!hIp) return;
+    PFN_GetAdaptersAddresses pfn = (PFN_GetAdaptersAddresses)GetProcAddress(hIp, "GetAdaptersAddresses");
+    if (!pfn) { FreeLibrary(hIp); return; }
+
+    ULONG bufLen = 16384;
+    BYTE* buf = (BYTE*)malloc(bufLen);
+    if (!buf) { FreeLibrary(hIp); return; }
+
+    // GAA_FLAG_SKIP_ANYCAST (0x2) | SKIP_MULTICAST (0x4) | SKIP_DNS_SERVER (0x8) = 0xE
+    ULONG ret = pfn(AF_UNSPEC, 0x000E, NULL, buf, &bufLen);
+    if (ret == ERROR_BUFFER_OVERFLOW && bufLen <= 262144) {
+        free(buf);
+        buf = (BYTE*)malloc(bufLen);
+        if (!buf) { FreeLibrary(hIp); return; }
+        ret = pfn(AF_UNSPEC, 0x000E, NULL, buf, &bufLen);
+    }
+
+    int bestKind = 0;
+    wchar_t bestName[64] = L"Offline";
+    if (ret == NO_ERROR) {
+        for (MIN_AA* aa = (MIN_AA*)buf; aa; aa = aa->Next) {
+            if (aa->OperStatus != 1) continue; // IfOperStatusUp == 1
+            if (aa->IfType != 71 && aa->IfType != 6) continue; // IEEE80211 or Ethernet
+            if (aa->Description) {
+                if (wcsstr(aa->Description, L"Virtual") || wcsstr(aa->Description, L"Bluetooth") ||
+                    wcsstr(aa->Description, L"Cloudflare") || wcsstr(aa->Description, L"WARP") ||
+                    wcsstr(aa->Description, L"Wintun") || wcsstr(aa->Description, L"VMware") ||
+                    wcsstr(aa->Description, L"Hyper-V") || wcsstr(aa->Description, L"Npcap")) {
+                    continue;
+                }
+            }
+            if (!aa->FirstUnicastAddress) continue;
+            int kind = (aa->IfType == 71) ? 1 : 2;
+            // Prefer Ethernet (2) over Wi-Fi (1) if both active, otherwise take first active
+            if (kind > bestKind) {
+                bestKind = kind;
+                if (aa->FriendlyName && aa->FriendlyName[0])
+                    lstrcpynW(bestName, aa->FriendlyName, 64);
+                else
+                    lstrcpynW(bestName, kind == 1 ? L"Wi-Fi" : L"Ethernet", 64);
+            }
+        }
+    }
+    free(buf);
+    FreeLibrary(hIp);
+    *outKind = bestKind;
+    lstrcpynW(outName, bestName, outNameCap);
+}
+
+static const wchar_t* K_WARP_CLI = L"C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe";
+
+static int RunWarpCliDirect(const wchar_t* args, char* outBuf, int outCap) {
+    if (outBuf && outCap > 0) outBuf[0] = '\0';
+    DWORD attr = GetFileAttributesW(K_WARP_CLI);
+    if (attr == INVALID_FILE_ATTRIBUTES) return -1; // not installed
+
+    wchar_t cmdLine[512];
+    wsprintfW(cmdLine, L"\"%s\" %s", K_WARP_CLI, args);
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (outBuf && outCap > 0) {
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 0;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | (hWrite ? STARTF_USESTDHANDLES : 0);
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(K_WARP_CLI, cmdLine, NULL, NULL, hWrite ? TRUE : FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (hRead) CloseHandle(hRead);
+        if (hWrite) CloseHandle(hWrite);
+        return 0;
+    }
+    if (hWrite) CloseHandle(hWrite);
+
+    if (hRead && outBuf && outCap > 0) {
+        int total = 0;
+        DWORD avail = 0;
+        DWORD start = GetTickCount();
+        while (total < outCap - 1) {
+            if (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                DWORD rd = 0;
+                if (!ReadFile(hRead, outBuf + total, (DWORD)(outCap - 1 - total), &rd, NULL) || rd == 0) break;
+                total += (int)rd;
+            } else {
+                if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                    while (total < outCap - 1 && PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                        DWORD rd = 0;
+                        if (!ReadFile(hRead, outBuf + total, (DWORD)(outCap - 1 - total), &rd, NULL) || rd == 0) break;
+                        total += (int)rd;
+                    }
+                    break;
+                }
+                if (GetTickCount() - start > 4000) {
+                    TerminateProcess(pi.hProcess, 1);
+                    break;
+                }
+            }
+        }
+        outBuf[total] = '\0';
+        CloseHandle(hRead);
+    } else {
+        WaitForSingleObject(pi.hProcess, 6000);
+    }
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (ec == 0) ? 1 : 0;
+}
+
+static void NetUpdateLabelLocked(void) {
+    const wchar_t* lbl = L"NET";
+    if (g_warpInstalled) {
+        if (InterlockedCompareExchange(&g_warpBusy, 0, 0)) lbl = L"WARP..";
+        else lbl = (g_warpState == 2) ? L"WARP" : L"WARP";
+    } else {
+        if (g_netKind == 1) lbl = L"WIFI";
+        else if (g_netKind == 2) lbl = L"ETH";
+        else lbl = L"OFF";
+    }
+    lstrcpynW(g_netLabelTxt, lbl, 24);
+}
+
+static int StrContainsCaseInsensitive(const char* hay, const char* needle);
+
+static DWORD WINAPI WarpRefreshThreadProc(LPVOID param) {
+    (void)param;
+    int kind = 0;
+    wchar_t name[64];
+    QueryNetAdapterStatus(&kind, name, 64);
+
+    char out[512];
+    int rc = RunWarpCliDirect(L"status", out, sizeof(out));
+    int installed = (rc >= 0) ? 1 : 0;
+    int wstate = 0;
+    if (installed) {
+        wstate = StrContainsCaseInsensitive(out, ": Connected") ? 2 : 1;
+    }
+
+    EnterCriticalSection(&g_netLock);
+    g_netKind = kind;
+    lstrcpynW(g_netName, name, 64);
+    g_warpInstalled = installed;
+    g_warpState = wstate;
+    NetUpdateLabelLocked();
+    LeaveCriticalSection(&g_netLock);
+
+    InterlockedExchange(&g_netRefreshing, 0);
+    if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_NET_UPDATED, 0, 0);
+    return 0;
+}
+
+static void RefreshNetAndWarpAsync(void) {
+    if (InterlockedCompareExchange(&g_netRefreshing, 1, 0) != 0) return;
+    HANDLE ht = CreateThread(NULL, 64 * 1024, WarpRefreshThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (ht) CloseHandle(ht);
+    else InterlockedExchange(&g_netRefreshing, 0);
+}
+
+static DWORD WINAPI WarpToggleThreadProc(LPVOID param) {
+    (void)param;
+    char out[512];
+    int rc = RunWarpCliDirect(L"status", out, sizeof(out));
+    if (rc >= 0) {
+        int isConn = StrContainsCaseInsensitive(out, ": Connected");
+        RunWarpCliDirect(isConn ? L"disconnect" : L"connect", NULL, 0);
+        Sleep(250);
+        rc = RunWarpCliDirect(L"status", out, sizeof(out));
+        int newState = (rc >= 0 && StrContainsCaseInsensitive(out, ": Connected")) ? 2 : 1;
+        EnterCriticalSection(&g_netLock);
+        g_warpInstalled = 1;
+        g_warpState = newState;
+        LeaveCriticalSection(&g_netLock);
+    } else {
+        EnterCriticalSection(&g_netLock);
+        g_warpInstalled = 0;
+        g_warpState = 0;
+        LeaveCriticalSection(&g_netLock);
+    }
+    InterlockedExchange(&g_warpBusy, 0);
+    EnterCriticalSection(&g_netLock);
+    NetUpdateLabelLocked();
+    LeaveCriticalSection(&g_netLock);
+    if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_NET_UPDATED, 0, 0);
+    return 0;
+}
+
+static void ToggleWarpAsync(void) {
+    if (InterlockedCompareExchange(&g_warpBusy, 1, 0) != 0) return;
+    EnterCriticalSection(&g_netLock);
+    NetUpdateLabelLocked();
+    LeaveCriticalSection(&g_netLock);
+    InvalidateTopBar();
+    if (g_quickVisible && g_hwndQuick) InvalidateRect(g_hwndQuick, NULL, FALSE);
+    HANDLE ht = CreateThread(NULL, 64 * 1024, WarpToggleThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (ht) CloseHandle(ht);
+    else InterlockedExchange(&g_warpBusy, 0);
+}
+
 // ---------------- System Stats (Zero PerformanceCounter) ----------------
 static void UpdateSystemStats(void) {
     // Clock (reformat only when hh:mm:ss changes)
@@ -1776,6 +2187,9 @@ static void UpdateSystemStats(void) {
             g_batTxtW = 0;
         }
     }
+
+    // Master Volume (Core Audio IAudioEndpointVolume — zero subprocess, zero extra thread)
+    AudioRefreshState();
 }
 
 // ---------------- Lightweight TopBar Extensions ----------------
@@ -1868,6 +2282,8 @@ static void LoadBarExtFile(const wchar_t* path) {
 
     if (ext.label[0] && ext.statusCmd[0]) {
         if (!ext.name[0]) WideCharToMultiByte(CP_UTF8, 0, ext.label, -1, ext.name, sizeof(ext.name), NULL, NULL);
+        // Built-in native WARP strip replaces legacy cloudflare-warp.ext box
+        if (_stricmp(ext.name, "cloudflare-warp") == 0) return;
         lstrcpynW(ext.display, ext.label, 32);
         g_exts[g_extCount++] = ext;
     }
@@ -2147,6 +2563,11 @@ static const char* BarHitTest(int x, int y) {
     if (PtInRect(&g_rcTopBat, pt)) return "bat";
     if (PtInRect(&g_rcFocus, pt)) return "focus";
     if (PtInRect(&g_rcCtrl, pt)) return "ctrl";
+    if (PtInRect(&g_rcMediaPrev, pt)) return "mprev";
+    if (PtInRect(&g_rcMediaPlay, pt)) return "mplay";
+    if (PtInRect(&g_rcMediaNext, pt)) return "mnext";
+    if (PtInRect(&g_rcTopVol, pt)) return "vol";
+    if (PtInRect(&g_rcTopNet, pt)) return "net";
 
     static char wsBuf[48];
     EnterCriticalSection(&g_stateLock);
@@ -2182,6 +2603,11 @@ static void ParseHoverState(const char* id) {
     else if (strcmp(id, "bat") == 0)   { g_hoverKind = HOV_BAT; g_hoverIdx = -1; }
     else if (strcmp(id, "focus") == 0) { g_hoverKind = HOV_FOCUS; g_hoverIdx = -1; }
     else if (strcmp(id, "ctrl") == 0)  { g_hoverKind = HOV_CTRL; g_hoverIdx = -1; }
+    else if (strcmp(id, "mprev") == 0) { g_hoverKind = HOV_MEDIA_PREV; g_hoverIdx = -1; }
+    else if (strcmp(id, "mplay") == 0) { g_hoverKind = HOV_MEDIA_PLAY; g_hoverIdx = -1; }
+    else if (strcmp(id, "mnext") == 0) { g_hoverKind = HOV_MEDIA_NEXT; g_hoverIdx = -1; }
+    else if (strcmp(id, "vol") == 0)   { g_hoverKind = HOV_VOL; g_hoverIdx = -1; }
+    else if (strcmp(id, "net") == 0)   { g_hoverKind = HOV_NET; g_hoverIdx = -1; }
     else if (strncmp(id, "ext:", 4) == 0) { g_hoverKind = HOV_EXT; g_hoverIdx = atoi(id + 4); }
     else if (strncmp(id, "ws:", 3) == 0)  { g_hoverKind = HOV_WS; g_hoverIdx = -1; }
     else { g_hoverKind = HOV_NONE; g_hoverIdx = -1; }
@@ -2411,6 +2837,186 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
         rx = clkR.left - rGap;
     }
 
+    // Unified Right-Side TopBar Strip: [ |<  >/||  >|  |  VOL %  |  o WARP ]
+    {
+        wchar_t netLbl[24];
+        int warpInst = 0, warpState = 0, netKind = 0;
+        int warpBusy = InterlockedCompareExchange(&g_warpBusy, 0, 0) ? 1 : 0;
+        EnterCriticalSection(&g_netLock);
+        lstrcpynW(netLbl, g_netLabelTxt, 24);
+        warpInst = g_warpInstalled;
+        warpState = g_warpState;
+        netKind = g_netKind;
+        LeaveCriticalSection(&g_netLock);
+
+        int volLen = lstrlenW(g_volTxt);
+        if (g_volTxtW == 0 && volLen > 0) {
+            SIZE sz; GetTextExtentPoint32W(hdc, g_volTxt, volLen, &sz);
+            g_volTxtW = sz.cx;
+        }
+        int netLen = lstrlenW(netLbl);
+        if (g_netTxtW == 0 || lstrcmpW(g_netLastLabel, netLbl) != 0) {
+            SIZE sz; GetTextExtentPoint32W(hdc, netLbl, netLen, &sz);
+            g_netTxtW = sz.cx;
+            lstrcpynW(g_netLastLabel, netLbl, 24);
+        }
+
+        int btnW = Px(18);
+        int mediaW = btnW * 3;
+        int volSegW = g_volTxtW + Px(12);
+        int dotSz = Px(6);
+        int netSegW = Px(7) + dotSz + Px(4) + g_netTxtW + Px(7);
+        int stripW = Px(4) + mediaW + Px(1) + volSegW + Px(1) + netSegW + Px(2);
+
+        if (rx - stripW > g_rcApps.right + Px(12)) {
+            int sTop = Px(3);
+            int sBot = h - Px(3);
+            RECT sr = { rx - stripW, sTop, rx, sBot };
+            g_rcStrip = sr;
+
+            // Single Tokyo Night container pill
+            FillRect(hdc, &sr, g_brCard);
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, g_quickVisible ? g_penAccent : g_penBorder);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, sr.left, sr.top, sr.right, sr.bottom);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldP);
+            }
+
+            HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+            HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+            int cyMid = h / 2;
+
+            // 1) Media controls: |<  >/||  >| (crisp vector GDI icons, 0 extra GDI objects)
+            int mx = sr.left + Px(3);
+            RECT rPrev = { mx, 0, mx + btnW, h };
+            RECT rPlay = { mx + btnW, 0, mx + btnW * 2, h };
+            RECT rNext = { mx + btnW * 2, 0, mx + btnW * 3, h };
+            g_rcMediaPrev = rPrev;
+            g_rcMediaPlay = rPlay;
+            g_rcMediaNext = rNext;
+
+            if (hKind == HOV_MEDIA_PREV) {
+                RECT hr = { rPrev.left + Px(1), sTop + 1, rPrev.right - Px(1), sBot - 1 };
+                FillRect(hdc, &hr, g_brHover);
+            } else if (hKind == HOV_MEDIA_PLAY) {
+                RECT hr = { rPlay.left + Px(1), sTop + 1, rPlay.right - Px(1), sBot - 1 };
+                FillRect(hdc, &hr, g_brHover);
+            } else if (hKind == HOV_MEDIA_NEXT) {
+                RECT hr = { rNext.left + Px(1), sTop + 1, rNext.right - Px(1), sBot - 1 };
+                FillRect(hdc, &hr, g_brHover);
+            }
+
+            HBRUSH oldBrM = (HBRUSH)SelectObject(hdc, dcBr);
+            HPEN oldPM = (HPEN)SelectObject(hdc, nullPen);
+            int iconH = Px(4);
+
+            // Prev icon: |<
+            {
+                int cx = (rPrev.left + rPrev.right) / 2;
+                COLORREF col = (hKind == HOV_MEDIA_PREV) ? COL_CYAN : COL_TITLE;
+                SetDCBrushColor(hdc, col);
+                Rectangle(hdc, cx - Px(4), cyMid - iconH, cx - Px(2), cyMid + iconH + 1);
+                POINT tri[3] = { { cx - Px(2), cyMid }, { cx + Px(3), cyMid - iconH }, { cx + Px(3), cyMid + iconH } };
+                Polygon(hdc, tri, 3);
+            }
+            // Play/Pause icon: >|
+            {
+                int cx = (rPlay.left + rPlay.right) / 2;
+                COLORREF col = (hKind == HOV_MEDIA_PLAY) ? COL_CYAN : COL_ACCENT;
+                SetDCBrushColor(hdc, col);
+                POINT tri[3] = { { cx - Px(4), cyMid - iconH }, { cx + Px(1), cyMid }, { cx - Px(4), cyMid + iconH } };
+                Polygon(hdc, tri, 3);
+                Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(3), cyMid + iconH + 1);
+                Rectangle(hdc, cx + Px(4), cyMid - iconH, cx + Px(5), cyMid + iconH + 1);
+            }
+            // Next icon: >|
+            {
+                int cx = (rNext.left + rNext.right) / 2;
+                COLORREF col = (hKind == HOV_MEDIA_NEXT) ? COL_CYAN : COL_TITLE;
+                SetDCBrushColor(hdc, col);
+                POINT tri[3] = { { cx - Px(3), cyMid - iconH }, { cx + Px(2), cyMid }, { cx - Px(3), cyMid + iconH } };
+                Polygon(hdc, tri, 3);
+                Rectangle(hdc, cx + Px(2), cyMid - iconH, cx + Px(4), cyMid + iconH + 1);
+            }
+            SelectObject(hdc, oldPM);
+            SelectObject(hdc, oldBrM);
+
+            // Divider 1
+            int div1X = mx + mediaW;
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+                MoveToEx(hdc, div1X, sTop + Px(3), NULL);
+                LineTo(hdc, div1X, sBot - Px(3));
+                SelectObject(hdc, oldP);
+            }
+
+            // 2) Master Volume section (wheel ±4%, left-click mute, right-click flyout)
+            RECT rVol = { div1X + 1, 0, div1X + 1 + volSegW, h };
+            g_rcTopVol = rVol;
+            if (hKind == HOV_VOL) {
+                RECT hr = { rVol.left, sTop + 1, rVol.right, sBot - 1 };
+                FillRect(hdc, &hr, g_brHover);
+            }
+            COLORREF volCol = g_volMuted ? COL_CRIT : ((hKind == HOV_VOL) ? COL_CYAN : COL_FG);
+            DrawTextCellFastSz(hdc, g_volTxt, volLen, g_volTxtW, barCy, &rVol, volCol, DT_CENTER);
+
+            // Divider 2
+            int div2X = rVol.right;
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+                MoveToEx(hdc, div2X, sTop + Px(3), NULL);
+                LineTo(hdc, div2X, sBot - Px(3));
+                SelectObject(hdc, oldP);
+            }
+
+            // 3) Network + Cloudflare WARP section (left-click flyout, right-click quick toggle)
+            RECT rNet = { div2X + 1, 0, sr.right - 1, h };
+            g_rcTopNet = rNet;
+            if (hKind == HOV_NET || g_quickVisible) {
+                RECT hr = { rNet.left, sTop + 1, rNet.right, sBot - 1 };
+                FillRect(hdc, &hr, g_quickVisible ? g_brSel : g_brHover);
+            }
+
+            COLORREF dotCol = COL_MUTED;
+            COLORREF lblCol = (hKind == HOV_NET || g_quickVisible) ? COL_FG : COL_MUTED2;
+            if (warpBusy) {
+                dotCol = COL_ACCENT;
+                lblCol = COL_ACCENT;
+            } else if (warpInst && warpState == 2) {
+                dotCol = COL_CYAN;
+                lblCol = COL_CYAN;
+            } else if (!warpInst && netKind > 0) {
+                dotCol = COL_ACCENT;
+                lblCol = (hKind == HOV_NET || g_quickVisible) ? COL_CYAN : COL_FG;
+            } else if (netKind == 0) {
+                dotCol = COL_CRIT;
+            }
+
+            int dx = rNet.left + Px(6);
+            int dy = (h - dotSz) / 2;
+            oldBrM = (HBRUSH)SelectObject(hdc, dcBr);
+            oldPM = (HPEN)SelectObject(hdc, nullPen);
+            SetDCBrushColor(hdc, dotCol);
+            Ellipse(hdc, dx, dy, dx + dotSz, dy + dotSz);
+            SelectObject(hdc, oldPM);
+            SelectObject(hdc, oldBrM);
+
+            RECT netTr = { dx + dotSz + Px(4), 0, rNet.right - Px(4), h };
+            DrawTextCellFastSz(hdc, netLbl, netLen, g_netTxtW, barCy, &netTr, lblCol, DT_LEFT);
+
+            rx = sr.left - rGap;
+        } else {
+            ZeroMemory(&g_rcStrip, sizeof(RECT));
+            ZeroMemory(&g_rcMediaPrev, sizeof(RECT));
+            ZeroMemory(&g_rcMediaPlay, sizeof(RECT));
+            ZeroMemory(&g_rcMediaNext, sizeof(RECT));
+            ZeroMemory(&g_rcTopVol, sizeof(RECT));
+            ZeroMemory(&g_rcTopNet, sizeof(RECT));
+        }
+    }
+
     // Extension pills (cached text width + stock DC_BRUSH!)
     if (g_extCount > 0 && g_toolExtensions) {
         BarExt extCopy[MAX_EXT];
@@ -2484,6 +3090,9 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
 
     BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
 }
+
+static void ToggleQuickFlyout(void);
+static void HideQuickFlyout(void);
 
 static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -2588,6 +3197,11 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateTopBar();
             return 0;
 
+        case WM_APP_NET_UPDATED:
+            InvalidateTopBar();
+            if (g_quickVisible && g_hwndQuick) InvalidateRect(g_hwndQuick, NULL, FALSE);
+            return 0;
+
         case WM_APP_TOGGLE_CTRL:
             ToggleControl();
             return 0;
@@ -2680,6 +3294,28 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
 
+        case WM_MOUSEWHEEL: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&g_rcTopVol, pt) || PtInRect(&g_rcStrip, pt)) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                AudioStepVolume(delta > 0 ? 4 : -4);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_RBUTTONDOWN: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            const char* id = BarHitTest(x, y);
+            if (strcmp(id, "vol") == 0) {
+                ToggleQuickFlyout();
+            } else if (strcmp(id, "net") == 0) {
+                ToggleWarpAsync();
+            }
+            return 0;
+        }
+
         case WM_LBUTTONDOWN: {
             int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
             const char* id = BarHitTest(x, y);
@@ -2693,6 +3329,16 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ToggleProcMon(1);
             } else if (strcmp(id, "bat") == 0) {
                 PostMessageW(hwnd, WM_APP_OPEN_CTRL_PAGE, 1, 0);
+            } else if (strcmp(id, "mprev") == 0) {
+                SendMediaKey(VK_MEDIA_PREV_TRACK);
+            } else if (strcmp(id, "mplay") == 0) {
+                SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+            } else if (strcmp(id, "mnext") == 0) {
+                SendMediaKey(VK_MEDIA_NEXT_TRACK);
+            } else if (strcmp(id, "vol") == 0) {
+                AudioToggleMute();
+            } else if (strcmp(id, "net") == 0) {
+                ToggleQuickFlyout();
             } else if (strcmp(id, "focus") == 0) {
                 int locked = 0;
                 EnterCriticalSection(&g_stateLock);
@@ -5375,6 +6021,382 @@ static LRESULT CALLBACK ProcMonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+// ---------------- Quick Flyout (Audio / Media / Network & WARP) ----------------
+// Zero background timer when closed; backbuffer freed + working set trimmed on hide.
+enum {
+    QHOV_NONE = 0, QHOV_SLIDER, QHOV_MUTE, QHOV_PREV, QHOV_PLAY, QHOV_NEXT, QHOV_WARP, QHOV_NETSET
+};
+
+static void PositionQuickFlyout(void) {
+    int w = Px(288);
+    int h = Px(236);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(12);
+    if (g_rcStrip.right > g_rcStrip.left) {
+        x = g_rcStrip.right - w;
+        if (x < wa.left + Px(8)) x = wa.left + Px(8);
+        if (x + w > wa.right - Px(8)) x = wa.right - w - Px(8);
+    }
+    int y = wa.top + Px(6);
+    SetWindowPos(g_hwndQuick, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+static void ShowQuickFlyout(void) {
+    if (g_quickVisible) {
+        HideQuickFlyout();
+        return;
+    }
+    AudioRefreshState();
+    RefreshNetAndWarpAsync();
+    g_quickHover = QHOV_NONE;
+    g_quickDragVol = 0;
+    g_quickVisible = 1;
+    PositionQuickFlyout();
+    ShowWindow(g_hwndQuick, SW_SHOW);
+    SetForegroundWindow(g_hwndQuick);
+    SetFocus(g_hwndQuick);
+    InvalidateRect(g_hwndQuick, NULL, FALSE);
+    InvalidateTopBar();
+}
+
+static void HideQuickFlyout(void) {
+    if (!g_quickVisible) return;
+    g_quickVisible = 0;
+    g_quickDragVol = 0;
+    g_quickHover = QHOV_NONE;
+    if (GetCapture() == g_hwndQuick) ReleaseCapture();
+    ShowWindow(g_hwndQuick, SW_HIDE);
+    BackBufFree(&g_bbQuick);
+    InvalidateTopBar();
+    TrimWorkingSet();
+}
+
+static void ToggleQuickFlyout(void) {
+    if (g_quickVisible) HideQuickFlyout();
+    else ShowQuickFlyout();
+}
+
+static int QuickHitTest(int x, int y) {
+    POINT pt = { x, y };
+    if (PtInRect(&g_qRcSlider, pt)) return QHOV_SLIDER;
+    if (PtInRect(&g_qRcMute, pt)) return QHOV_MUTE;
+    if (PtInRect(&g_qRcPrev, pt)) return QHOV_PREV;
+    if (PtInRect(&g_qRcPlay, pt)) return QHOV_PLAY;
+    if (PtInRect(&g_qRcNext, pt)) return QHOV_NEXT;
+    if (PtInRect(&g_qRcWarp, pt)) return QHOV_WARP;
+    if (PtInRect(&g_qRcNetSet, pt)) return QHOV_NETSET;
+    return QHOV_NONE;
+}
+
+static void QuickApplySliderX(int x) {
+    int pad = Px(4);
+    int left = g_qRcSlider.left + pad;
+    int right = g_qRcSlider.right - pad;
+    if (right <= left) return;
+    int pct = (x - left) * 100 / (right - left);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    AudioSetVolumePct(pct);
+}
+
+static void PaintQuickFlyout(HWND hwnd, HDC hdcOut) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC hdc = BackBufEnsure(&g_bbQuick, hdcOut, w, h);
+    if (!hdc) return;
+
+    FillRect(hdc, &rc, g_brBg);
+    SetBkMode(hdc, TRANSPARENT);
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, w, h);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldP);
+    }
+
+    int padX = Px(14);
+    int curY = Px(12);
+    int innerW = w - padX * 2;
+
+    // Copy network snapshot
+    int netKind = 0, warpInst = 0, warpState = 0;
+    wchar_t netName[64];
+    int warpBusy = InterlockedCompareExchange(&g_warpBusy, 0, 0) ? 1 : 0;
+    EnterCriticalSection(&g_netLock);
+    netKind = g_netKind;
+    warpInst = g_warpInstalled;
+    warpState = g_warpState;
+    lstrcpynW(netName, g_netName, 64);
+    LeaveCriticalSection(&g_netLock);
+
+    HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+    HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+
+    // Header
+    RECT hdrR = { padX, curY, padX + Px(140), curY + Px(20) };
+    DrawTextCell(hdc, g_fontHead, L"Quick Controls", &hdrR, COL_FG, DT_LEFT);
+
+    wchar_t subTxt[80];
+    if (netKind == 1) wsprintfW(subTxt, L"Wi-Fi \u00B7 %s", netName);
+    else if (netKind == 2) wsprintfW(subTxt, L"Ethernet \u00B7 %s", netName);
+    else lstrcpyW(subTxt, L"Offline");
+    RECT subR = { padX + Px(110), curY, w - padX, curY + Px(20) };
+    DrawTextCell(hdc, g_fontSub, subTxt, &subR, (netKind > 0) ? COL_CYAN : COL_CRIT, DT_RIGHT | DT_END_ELLIPSIS);
+    curY += Px(28);
+
+    // Separator
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        MoveToEx(hdc, padX, curY, NULL);
+        LineTo(hdc, w - padX, curY);
+        SelectObject(hdc, oldP);
+    }
+    curY += Px(10);
+
+    // Section 1: Audio / Volume slider + Mute
+    {
+        RECT lblR = { padX, curY, padX + Px(100), curY + Px(16) };
+        DrawTextCell(hdc, g_fontSub, L"VOLUME", &lblR, COL_MUTED2, DT_LEFT);
+        wchar_t pctBuf[16];
+        if (g_volPct < 0) lstrcpyW(pctBuf, L"--");
+        else if (g_volMuted) wsprintfW(pctBuf, L"Muted (%d%%)", g_volPct);
+        else wsprintfW(pctBuf, L"%d%%", g_volPct);
+        RECT valR = { w - padX - Px(100), curY, w - padX, curY + Px(16) };
+        DrawTextCell(hdc, g_fontSub, pctBuf, &valR, g_volMuted ? COL_CRIT : COL_CYAN, DT_RIGHT);
+        curY += Px(20);
+
+        int muteW = Px(56);
+        int gap = Px(8);
+        int sliderW = innerW - muteW - gap;
+        int rowH = Px(28);
+        RECT sHit = { padX, curY, padX + sliderW, curY + rowH };
+        g_qRcSlider = sHit;
+
+        // Track
+        int trackH = Px(6);
+        int trackY = curY + (rowH - trackH) / 2;
+        RECT trk = { padX + Px(4), trackY, padX + sliderW - Px(4), trackY + trackH };
+        FillRect(hdc, &trk, g_brCard);
+        int trkW = trk.right - trk.left;
+        int showPct = (g_volPct < 0) ? 0 : g_volPct;
+        int fillW = trkW * showPct / 100;
+
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, dcBr);
+        HPEN oldP = (HPEN)SelectObject(hdc, nullPen);
+        if (fillW > 0) {
+            SetDCBrushColor(hdc, g_volMuted ? COL_MUTED : ((g_quickHover == QHOV_SLIDER || g_quickDragVol) ? COL_CYAN : COL_ACCENT));
+            Rectangle(hdc, trk.left, trk.top, trk.left + fillW, trk.bottom);
+        }
+        // Thumb knob
+        int knobX = trk.left + fillW;
+        int knobR = Px(6);
+        int cy = curY + rowH / 2;
+        SetDCBrushColor(hdc, g_volMuted ? COL_MUTED2 : COL_FG);
+        Ellipse(hdc, knobX - knobR, cy - knobR, knobX + knobR, cy + knobR);
+        SelectObject(hdc, oldP);
+        SelectObject(hdc, oldBr);
+
+        // Mute button
+        RECT mBtn = { padX + sliderW + gap, curY + Px(2), w - padX, curY + rowH - Px(2) };
+        g_qRcMute = mBtn;
+        FillRect(hdc, &mBtn, (g_quickHover == QHOV_MUTE) ? g_brHover : (g_volMuted ? g_brSel : g_brCard));
+        oldP = (HPEN)SelectObject(hdc, (g_quickHover == QHOV_MUTE) ? g_penAccent : g_penBorder);
+        oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, mBtn.left, mBtn.top, mBtn.right, mBtn.bottom);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldP);
+        DrawTextCell(hdc, g_fontSub, g_volMuted ? L"Unmute" : L"Mute", &mBtn,
+                     g_volMuted ? COL_CRIT : ((g_quickHover == QHOV_MUTE) ? COL_CYAN : COL_FG), DT_CENTER);
+
+        curY += rowH + Px(12);
+    }
+
+    // Section 2: Media Controls
+    {
+        RECT lblR = { padX, curY, padX + Px(120), curY + Px(16) };
+        DrawTextCell(hdc, g_fontSub, L"MEDIA", &lblR, COL_MUTED2, DT_LEFT);
+        curY += Px(20);
+
+        int gap = Px(8);
+        int btnW = (innerW - gap * 2) / 3;
+        int btnH = Px(30);
+        RECT bPrev = { padX, curY, padX + btnW, curY + btnH };
+        RECT bPlay = { bPrev.right + gap, curY, bPrev.right + gap + btnW, curY + btnH };
+        RECT bNext = { bPlay.right + gap, curY, w - padX, curY + btnH };
+        g_qRcPrev = bPrev;
+        g_qRcPlay = bPlay;
+        g_qRcNext = bNext;
+
+        RECT* btns[3] = { &bPrev, &bPlay, &bNext };
+        int hids[3] = { QHOV_PREV, QHOV_PLAY, QHOV_NEXT };
+        const wchar_t* lbls[3] = { L"|< Prev", L"Play / Pause", L"Next >|" };
+        for (int i = 0; i < 3; i++) {
+            int hov = (g_quickHover == hids[i]);
+            FillRect(hdc, btns[i], hov ? g_brHover : g_brCard);
+            HPEN oldP = (HPEN)SelectObject(hdc, hov ? g_penAccent : g_penBorder);
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, btns[i]->left, btns[i]->top, btns[i]->right, btns[i]->bottom);
+            SelectObject(hdc, oldBr);
+            SelectObject(hdc, oldP);
+            DrawTextCell(hdc, g_fontSub, lbls[i], btns[i],
+                         hov ? COL_CYAN : (i == 1 ? COL_ACCENT : COL_FG), DT_CENTER);
+        }
+        curY += btnH + Px(14);
+    }
+
+    // Section 3: Cloudflare WARP & Network Settings
+    {
+        RECT lblR = { padX, curY, padX + Px(160), curY + Px(16) };
+        DrawTextCell(hdc, g_fontSub, L"NETWORK & WARP", &lblR, COL_MUTED2, DT_LEFT);
+        curY += Px(20);
+
+        int rowH = Px(32);
+        RECT wBtn = { padX, curY, w - padX, curY + rowH };
+        g_qRcWarp = wBtn;
+        int wHov = (g_quickHover == QHOV_WARP);
+        int wOn = (warpInst && warpState == 2);
+        FillRect(hdc, &wBtn, wHov ? g_brHover : (wOn ? g_brSel : g_brCard));
+        {
+            HPEN oldP = (HPEN)SelectObject(hdc, (wHov || wOn) ? g_penAccent : g_penBorder);
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, wBtn.left, wBtn.top, wBtn.right, wBtn.bottom);
+            SelectObject(hdc, oldBr);
+            SelectObject(hdc, oldP);
+        }
+        int dotSz = Px(8);
+        int dx = wBtn.left + Px(10);
+        int dy = wBtn.top + (rowH - dotSz) / 2;
+        COLORREF dotCol = warpBusy ? COL_ACCENT : (wOn ? COL_CYAN : COL_MUTED);
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, dcBr);
+        HPEN oldP = (HPEN)SelectObject(hdc, nullPen);
+        SetDCBrushColor(hdc, dotCol);
+        Ellipse(hdc, dx, dy, dx + dotSz, dy + dotSz);
+        SelectObject(hdc, oldP);
+        SelectObject(hdc, oldBr);
+
+        RECT wtL = { dx + dotSz + Px(8), wBtn.top, wBtn.left + Px(150), wBtn.bottom };
+        DrawTextCell(hdc, g_fontRowBold, L"Cloudflare WARP", &wtL, wOn ? COL_CYAN : COL_FG, DT_LEFT);
+
+        const wchar_t* stTxt = warpBusy ? L"Switching..." : (!warpInst ? L"Not installed" : (wOn ? L"Connected" : L"Disconnected"));
+        RECT wtR = { wBtn.left + Px(140), wBtn.top, wBtn.right - Px(10), wBtn.bottom };
+        DrawTextCell(hdc, g_fontSub, stTxt, &wtR, warpBusy ? COL_ACCENT : (wOn ? COL_CYAN : COL_MUTED2), DT_RIGHT);
+        curY += rowH + Px(8);
+
+        // Network settings button
+        int setH = Px(26);
+        RECT nsBtn = { padX, curY, w - padX, curY + setH };
+        g_qRcNetSet = nsBtn;
+        int nsHov = (g_quickHover == QHOV_NETSET);
+        FillRect(hdc, &nsBtn, nsHov ? g_brHover : g_brCard);
+        {
+            HPEN oldP2 = (HPEN)SelectObject(hdc, nsHov ? g_penAccent : g_penBorder);
+            HBRUSH oldBr2 = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, nsBtn.left, nsBtn.top, nsBtn.right, nsBtn.bottom);
+            SelectObject(hdc, oldBr2);
+            SelectObject(hdc, oldP2);
+        }
+        DrawTextCell(hdc, g_fontSub, L"Open Network / Wi-Fi Settings", &nsBtn, nsHov ? COL_CYAN : COL_TITLE, DT_CENTER);
+    }
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+}
+
+static LRESULT CALLBACK QuickProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_quickVisible) HideQuickFlyout();
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) HideQuickFlyout();
+            else if (wp == VK_LEFT) AudioStepVolume(-4);
+            else if (wp == VK_RIGHT) AudioStepVolume(4);
+            else if (wp == 'M') AudioToggleMute();
+            else if (wp == VK_SPACE) SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+            return 0;
+
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            AudioStepVolume(delta > 0 ? 4 : -4);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            if (g_quickDragVol) {
+                QuickApplySliderX(x);
+                return 0;
+            }
+            int hov = QuickHitTest(x, y);
+            if (hov != g_quickHover) {
+                g_quickHover = hov;
+                InvalidateRect(hwnd, NULL, FALSE);
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetCursor(LoadCursorW(NULL, hov ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_quickHover != QHOV_NONE) {
+                g_quickHover = QHOV_NONE;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            int hov = QuickHitTest(x, y);
+            if (hov == QHOV_SLIDER) {
+                g_quickDragVol = 1;
+                SetCapture(hwnd);
+                QuickApplySliderX(x);
+            } else if (hov == QHOV_MUTE) {
+                AudioToggleMute();
+            } else if (hov == QHOV_PREV) {
+                SendMediaKey(VK_MEDIA_PREV_TRACK);
+            } else if (hov == QHOV_PLAY) {
+                SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+            } else if (hov == QHOV_NEXT) {
+                SendMediaKey(VK_MEDIA_NEXT_TRACK);
+            } else if (hov == QHOV_WARP) {
+                ToggleWarpAsync();
+            } else if (hov == QHOV_NETSET) {
+                HideQuickFlyout();
+                ShellExecuteW(NULL, L"open", L"ms-settings:network-wifi", NULL, NULL, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+            if (g_quickDragVol) {
+                g_quickDragVol = 0;
+                ReleaseCapture();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintQuickFlyout(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static DWORD WINAPI EventThreadProc(LPVOID param) {
     (void)param;
     HANDLE handles[11] = {
@@ -5421,7 +6443,9 @@ static void QuitAll(void) {
     if (g_hwndExpose) DestroyWindow(g_hwndExpose);
     if (g_hwndTerm) DestroyWindow(g_hwndTerm);
     if (g_hwndProcMon) DestroyWindow(g_hwndProcMon);
+    if (g_hwndQuick) DestroyWindow(g_hwndQuick);
     if (g_hwndBar) DestroyWindow(g_hwndBar);
+    AudioFreeEndpoint();
     if (g_pmPrev) { free(g_pmPrev); g_pmPrev = NULL; }
     if (g_pmRows) { free(g_pmRows); g_pmRows = NULL; }
     if (g_pmSysBuf) { free(g_pmSysBuf); g_pmSysBuf = NULL; g_pmSysBufCap = 0; }
@@ -5474,6 +6498,7 @@ static void FreeGdiResources(void) {
     BackBufFree(&g_bbExp);
     BackBufFree(&g_bbTerm);
     BackBufFree(&g_bbPm);
+    BackBufFree(&g_bbQuick);
     if (g_fontBar) DeleteObject(g_fontBar);
     if (g_fontIcon) DeleteObject(g_fontIcon);
     if (g_fontHead) DeleteObject(g_fontHead);
@@ -5589,6 +6614,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     InitializeCriticalSection(&g_wsSockLock);
     InitializeCriticalSection(&g_expLock);
     InitializeCriticalSection(&g_extLock);
+    InitializeCriticalSection(&g_netLock);
 
     InitGdiResources();
     UpdateSystemStats();
@@ -5633,6 +6659,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     wc.lpszClassName = L"OmarchyProcMonWnd";
     RegisterClassExW(&wc);
 
+    wc.lpfnWndProc = QuickProc;
+    wc.lpszClassName = L"OmarchyQuickWnd";
+    RegisterClassExW(&wc);
+
     // Create TopBar
     int sw = GetSystemMetrics(SM_CXSCREEN);
     g_hwndBar = CreateWindowExW(
@@ -5674,7 +6704,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         0, 0, Px(340), Px(370),
         NULL, NULL, hInst, NULL);
 
+    // Create Quick Flyout popup (Audio / Media / Net & WARP — hidden, 0 timer when closed)
+    g_hwndQuick = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyQuickWnd", L"Quick Controls",
+        WS_POPUP,
+        0, 0, Px(288), Px(236),
+        NULL, NULL, hInst, NULL);
+
     AddTrayIcon(g_hwndBar);
+
+    // One-shot initial Network / WARP status fetch (exits immediately, 0 idle thread)
+    RefreshNetAndWarpAsync();
 
     g_evThread = CreateThread(NULL, 128 * 1024, EventThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     g_wsThread = CreateThread(NULL, 128 * 1024, WsThreadProc, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -5715,6 +6756,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     DeleteCriticalSection(&g_wsSockLock);
     DeleteCriticalSection(&g_expLock);
     DeleteCriticalSection(&g_extLock);
+    DeleteCriticalSection(&g_netLock);
+    if (g_comInited) CoUninitialize();
     CloseHandle(hMutex);
     return 0;
 }
