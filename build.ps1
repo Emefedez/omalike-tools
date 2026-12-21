@@ -20,6 +20,8 @@ if (-not (Test-Path $vcvars)) {
 
 $shellSrc = Join-Path $Root 'src\omalike-shell.c'
 $shellExe = Join-Path $OutDir 'omarchy-shell.exe'
+$focusSrc = Join-Path $Root 'src\focus-lock.c'
+$focusExe = Join-Path $OutDir 'focus-lock.exe'
 $shimSrc  = Join-Path $Root 'src\shim.c'
 
 Write-Host "[omalike-tools] Compiling omarchy-shell.exe..." -ForegroundColor Cyan
@@ -27,10 +29,15 @@ $cmd = "`"$vcvars`" && cl /nologo /O2 /MD /GL /Gy /Gw /W3 /D_CRT_SECURE_NO_WARNI
 cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
 
+Write-Host "[omalike-tools] Compiling focus-lock.exe..." -ForegroundColor Cyan
+$cmdFocus = "`"$vcvars`" && cl /nologo /O2 /MD /GL /Gy /Gw /W3 /D_CRT_SECURE_NO_WARNINGS /Fe:`"$focusExe`" `"$focusSrc`" /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib advapi32.lib"
+cmd.exe /c $cmdFocus
+if ($LASTEXITCODE -ne 0) { throw "focus-lock build failed with exit code $LASTEXITCODE" }
+
 # Clean up .obj files in repo root
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Root '*.obj'), (Join-Path $OutDir '*.obj')
 
-Write-Host "[omalike-tools] Built: $shellExe" -ForegroundColor Green
+Write-Host "[omalike-tools] Built: $shellExe, $focusExe" -ForegroundColor Green
 
 if ($Deploy) {
     $deployDir = Join-Path $env:USERPROFILE '.config\omarchy-setup'
@@ -39,6 +46,7 @@ if ($Deploy) {
     Get-Process -Name 'omarchy-shell' -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 400
     Copy-Item -Force $shellExe (Join-Path $deployDir 'omarchy-shell.exe')
+    Copy-Item -Force $focusExe (Join-Path $deployDir 'focus-lock.exe')
     Copy-Item -Force (Join-Path $Root 'extensions\*') (Join-Path $deployDir 'extensions\') -ErrorAction SilentlyContinue
     Copy-Item -Force (Join-Path $Root 'helpers\wpkg.ps1') (Join-Path $env:USERPROFILE '.local\bin\wpkg.ps1') -ErrorAction SilentlyContinue
     Start-Process -FilePath (Join-Path $deployDir 'omarchy-shell.exe')

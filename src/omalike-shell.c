@@ -166,6 +166,9 @@ static BackBuf g_bbClip = {0};
 static BackBuf g_bbEmoji = {0};
 static BackBuf g_bbToast = {0};
 static BackBuf g_bbCal = {0};
+static BackBuf g_bbTools = {0};
+static HDC g_pinMemDc = NULL;
+static HBITMAP g_pinMemOldBmp = NULL;
 
 static HDC BackBufEnsure(BackBuf* bb, HDC hdcRef, int w, int h) {
     if (w <= 0 || h <= 0) return NULL;
@@ -657,15 +660,24 @@ static const wchar_t* K_NIGHTLIGHT_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\"
     L"default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
 
+static HKEY g_hNightLightKey = NULL;
+
 static int IsNightLightOn(void) {
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, K_NIGHTLIGHT_KEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
-        return -1;
+    if (!g_hNightLightKey) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, K_NIGHTLIGHT_KEY, 0, KEY_QUERY_VALUE, &g_hNightLightKey) != ERROR_SUCCESS) {
+            g_hNightLightKey = NULL;
+            return -1;
+        }
+    }
     BYTE buf[128];
     DWORD type = 0, cb = sizeof(buf);
-    LONG rc = RegQueryValueExW(hKey, L"Data", NULL, &type, buf, &cb);
-    RegCloseKey(hKey);
-    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb < 25) return -1;
+    LONG rc = RegQueryValueExW(g_hNightLightKey, L"Data", NULL, &type, buf, &cb);
+    if (rc != ERROR_SUCCESS) {
+        RegCloseKey(g_hNightLightKey);
+        g_hNightLightKey = NULL;
+        return -1;
+    }
+    if (type != REG_BINARY || cb < 25) return -1;
     if (buf[23] == 0x10 && buf[24] == 0x00) return 1;
     if (buf[23] == 0x10 && buf[24] == 0x01) return 0;
     if (cb >= 41 && buf[18] == 0x13) return 0;
@@ -2068,28 +2080,39 @@ static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap
     *outKind = 0;
     lstrcpynW(outName, L"Offline", outNameCap);
 
-    HMODULE hIp = LoadLibraryW(L"iphlpapi.dll");
-    if (!hIp) return;
-    PFN_GetAdaptersAddresses pfn = (PFN_GetAdaptersAddresses)GetProcAddress(hIp, "GetAdaptersAddresses");
-    if (!pfn) { FreeLibrary(hIp); return; }
+    static HMODULE s_hIp = NULL;
+    static PFN_GetAdaptersAddresses s_pfn = NULL;
+    static BYTE* s_buf = NULL;
+    static ULONG s_cap = 0;
 
-    ULONG bufLen = 16384;
-    BYTE* buf = (BYTE*)malloc(bufLen);
-    if (!buf) { FreeLibrary(hIp); return; }
+    if (!s_pfn) {
+        if (!s_hIp) s_hIp = LoadLibraryW(L"iphlpapi.dll");
+        if (!s_hIp) return;
+        s_pfn = (PFN_GetAdaptersAddresses)GetProcAddress(s_hIp, "GetAdaptersAddresses");
+        if (!s_pfn) return;
+    }
 
+    if (!s_buf) {
+        s_cap = 16384;
+        s_buf = (BYTE*)malloc(s_cap);
+        if (!s_buf) { s_cap = 0; return; }
+    }
+
+    ULONG bufLen = s_cap;
     // GAA_FLAG_SKIP_ANYCAST (0x2) | SKIP_MULTICAST (0x4) | SKIP_DNS_SERVER (0x8) = 0xE
-    ULONG ret = pfn(AF_UNSPEC, 0x000E, NULL, buf, &bufLen);
+    ULONG ret = s_pfn(AF_UNSPEC, 0x000E, NULL, s_buf, &bufLen);
     if (ret == ERROR_BUFFER_OVERFLOW && bufLen <= 262144) {
-        free(buf);
-        buf = (BYTE*)malloc(bufLen);
-        if (!buf) { FreeLibrary(hIp); return; }
-        ret = pfn(AF_UNSPEC, 0x000E, NULL, buf, &bufLen);
+        BYTE* nb = (BYTE*)realloc(s_buf, bufLen);
+        if (!nb) return;
+        s_buf = nb;
+        s_cap = bufLen;
+        ret = s_pfn(AF_UNSPEC, 0x000E, NULL, s_buf, &bufLen);
     }
 
     int bestKind = 0;
     wchar_t bestName[64] = L"Offline";
     if (ret == NO_ERROR) {
-        for (MIN_AA* aa = (MIN_AA*)buf; aa; aa = aa->Next) {
+        for (MIN_AA* aa = (MIN_AA*)s_buf; aa; aa = aa->Next) {
             if (aa->OperStatus != 1) continue; // IfOperStatusUp == 1
             if (aa->IfType != 71 && aa->IfType != 6) continue; // IEEE80211 or Ethernet
             if (aa->Description) {
@@ -2112,8 +2135,6 @@ static void QueryNetAdapterStatus(int* outKind, wchar_t* outName, int outNameCap
             }
         }
     }
-    free(buf);
-    FreeLibrary(hIp);
     *outKind = bestKind;
     lstrcpynW(outName, bestName, outNameCap);
 }
@@ -3354,8 +3375,8 @@ static void ExecuteToolsMenuCmd(int cmd) {
 
 static void DrawToolsMenuIcon(HDC hdc, int id, int cx, int cy, COLORREF col) {
     int r = Px(5);
-    HPEN pen = CreatePen(PS_SOLID, (Px(1) > 1 ? Px(1) : 1), col);
-    HPEN op = (HPEN)SelectObject(hdc, pen);
+    HPEN op = (HPEN)SelectObject(hdc, GetStockObject(DC_PEN));
+    SetDCPenColor(hdc, col);
     HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
     switch (id) {
         case 3001: // Clipboard
@@ -3414,7 +3435,6 @@ static void DrawToolsMenuIcon(HDC hdc, int id, int cx, int cy, COLORREF col) {
     }
     SelectObject(hdc, obr);
     SelectObject(hdc, op);
-    DeleteObject(pen);
 }
 
 static int ToolsMenuRowY(int idx) {
@@ -3442,9 +3462,8 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HDC hdcOut = BeginPaint(hwnd, &ps);
             RECT rc; GetClientRect(hwnd, &rc);
             int w = rc.right, h = rc.bottom;
-            HDC hdc = CreateCompatibleDC(hdcOut);
-            HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
-            HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+            HDC hdc = BackBufEnsure(&g_bbTools, hdcOut, w, h);
+            if (!hdc) { EndPaint(hwnd, &ps); return 0; }
 
             FillRect(hdc, &rc, g_brBg);
             HPEN op = (HPEN)SelectObject(hdc, g_penAccent);
@@ -3485,9 +3504,6 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 y += rh;
             }
             BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
-            SelectObject(hdc, oldBmp);
-            DeleteObject(bmp);
-            DeleteDC(hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -3531,6 +3547,7 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (LOWORD(wp) == WA_INACTIVE) DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            BackBufFree(&g_bbTools);
             g_hwndToolsMenu = NULL;
             return 0;
     }
@@ -7176,13 +7193,12 @@ static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetDCBrushColor(hdc, g_toastTone);
                 RECT bar = { 0, 0, Px(4), h };
                 FillRect(hdc, &bar, dcBr);
-                HPEN pen = CreatePen(PS_SOLID, 1, g_toastTone);
-                HPEN oldP = (HPEN)SelectObject(hdc, pen);
+                HPEN oldP = (HPEN)SelectObject(hdc, GetStockObject(DC_PEN));
+                SetDCPenColor(hdc, g_toastTone);
                 HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
                 Rectangle(hdc, 0, 0, w, h);
                 SelectObject(hdc, oldBr);
                 SelectObject(hdc, oldP);
-                DeleteObject(pen);
                 RECT tr = { Px(14), Px(10), w - Px(12), Px(30) };
                 DrawTextCell(hdc, g_fontRowBold, g_toastTitle, &tr, g_toastTone, DT_LEFT | DT_END_ELLIPSIS);
                 RECT mr = { Px(14), Px(32), w - Px(12), h - Px(10) };
@@ -7260,33 +7276,63 @@ static void SetDndStateNative(int enabled) {
         REG_DWORD, &val, sizeof(val));
 }
 
-static int IsProcessRunningByName(const wchar_t* exeName) {
+static HANDLE g_tpCachedProc = NULL;
+static DWORD g_tpLastSnapTick = 0;
+static int g_tpLastSnapFound = 0;
+
+static int IsTPFanRunningFast(void) {
+    // 1. Check cached process handle (~0.001 ms)
+    if (g_tpCachedProc) {
+        DWORD ec = 0;
+        if (GetExitCodeProcess(g_tpCachedProc, &ec) && ec == STILL_ACTIVE) return 1;
+        CloseHandle(g_tpCachedProc);
+        g_tpCachedProc = NULL;
+    }
+    // 2. Check window directly (~0.01 ms)
+    HWND hw = FindTPFanWindow();
+    if (hw) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hw, &pid);
+        if (pid) g_tpCachedProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        g_tpLastSnapFound = 1;
+        return 1;
+    }
+    // 3. Throttled Toolhelp fallback (max once per 15s when not running)
+    DWORD now = GetTickCount();
+    if (g_tpLastSnapTick && (now - g_tpLastSnapTick < 15000)) return g_tpLastSnapFound;
+    g_tpLastSnapTick = now;
     int found = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe;
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
-                found = 1;
-                break;
-            }
-        } while (Process32NextW(snap, &pe));
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"TPFanControl.exe") == 0) {
+                    found = 1;
+                    g_tpCachedProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
     }
-    CloseHandle(snap);
+    g_tpLastSnapFound = found;
     return found;
 }
+
+static SC_HANDLE g_scmHandle = NULL;
+static SC_HANDLE g_svcTvicHandle = NULL;
 
 static void QueryTVicPortService(char* stateOut, int cap, int* activeOut) {
     lstrcpynA(stateOut, "NOT_FOUND", cap);
     *activeOut = 0;
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm) return;
-    SC_HANDLE svc = OpenServiceW(scm, L"TVicPort64", SERVICE_QUERY_STATUS);
-    if (svc) {
+    if (!g_scmHandle) g_scmHandle = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!g_scmHandle) return;
+    if (!g_svcTvicHandle) g_svcTvicHandle = OpenServiceW(g_scmHandle, L"TVicPort64", SERVICE_QUERY_STATUS);
+    if (g_svcTvicHandle) {
         SERVICE_STATUS ss;
-        if (QueryServiceStatus(svc, &ss)) {
+        if (QueryServiceStatus(g_svcTvicHandle, &ss)) {
             switch (ss.dwCurrentState) {
                 case SERVICE_RUNNING: lstrcpynA(stateOut, "RUNNING", cap); *activeOut = 1; break;
                 case SERVICE_STOPPED: lstrcpynA(stateOut, "STOPPED", cap); break;
@@ -7294,10 +7340,48 @@ static void QueryTVicPortService(char* stateOut, int cap, int* activeOut) {
                 case SERVICE_STOP_PENDING: lstrcpynA(stateOut, "STOPPING", cap); break;
                 default: lstrcpynA(stateOut, "UNKNOWN", cap); break;
             }
+        } else {
+            CloseServiceHandle(g_svcTvicHandle);
+            g_svcTvicHandle = NULL;
         }
-        CloseServiceHandle(svc);
     }
-    CloseServiceHandle(scm);
+}
+
+#define MAX_BAT_HANDLES 4
+static HANDLE g_batHandles[MAX_BAT_HANDLES] = { NULL, NULL, NULL, NULL };
+static int g_batHandleCount = 0;
+static int g_batHandlesInit = 0;
+
+static void CloseBatteryHandles(void) {
+    for (int i = 0; i < g_batHandleCount; i++) {
+        if (g_batHandles[i] && g_batHandles[i] != INVALID_HANDLE_VALUE) CloseHandle(g_batHandles[i]);
+        g_batHandles[i] = NULL;
+    }
+    g_batHandleCount = 0;
+    g_batHandlesInit = 0;
+}
+
+static void EnsureBatteryHandles(void) {
+    if (g_batHandlesInit) return;
+    g_batHandlesInit = 1;
+    g_batHandleCount = 0;
+    HDEVINFO hdev = SetupDiGetClassDevsW(&K_GUID_DEVCLASS_BATTERY, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hdev == INVALID_HANDLE_VALUE) return;
+    SP_DEVICE_INTERFACE_DATA did;
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; idx < MAX_BAT_HANDLES && SetupDiEnumDeviceInterfaces(hdev, NULL, &K_GUID_DEVCLASS_BATTERY, idx, &did); idx++) {
+        DWORD needed = 0;
+        SetupDiGetDeviceInterfaceDetailW(hdev, &did, NULL, 0, &needed, NULL);
+        if (needed == 0 || needed > 4096) continue;
+        BYTE detailBuf[4096];
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W* detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)detailBuf;
+        detail->cbSize = sizeof(*detail);
+        if (!SetupDiGetDeviceInterfaceDetailW(hdev, &did, detail, needed, NULL, NULL)) continue;
+        HANDLE hb = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hb != INVALID_HANDLE_VALUE) g_batHandles[g_batHandleCount++] = hb;
+    }
+    SetupDiDestroyDeviceInfoList(hdev);
 }
 
 static void CollectBatteryTelemetry(BatTelemetry* out) {
@@ -7322,58 +7406,47 @@ static void CollectBatteryTelemetry(BatTelemetry* out) {
         }
     }
 
-    // Native IOCTL battery query (0 WMI, 0 PowerShell, <0.5 ms!)
-    HDEVINFO hdev = SetupDiGetClassDevsW(&K_GUID_DEVCLASS_BATTERY, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (hdev != INVALID_HANDLE_VALUE) {
-        SP_DEVICE_INTERFACE_DATA did;
-        did.cbSize = sizeof(did);
-        for (DWORD idx = 0; idx < 4 && SetupDiEnumDeviceInterfaces(hdev, NULL, &K_GUID_DEVCLASS_BATTERY, idx, &did); idx++) {
-            DWORD needed = 0;
-            SetupDiGetDeviceInterfaceDetailW(hdev, &did, NULL, 0, &needed, NULL);
-            if (needed == 0 || needed > 4096) continue;
-            BYTE detailBuf[4096];
-            SP_DEVICE_INTERFACE_DETAIL_DATA_W* detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)detailBuf;
-            detail->cbSize = sizeof(*detail);
-            if (!SetupDiGetDeviceInterfaceDetailW(hdev, &did, detail, needed, NULL, NULL)) continue;
-            HANDLE hb = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hb == INVALID_HANDLE_VALUE) continue;
-            ULONG wait = 0, tag = 0, ret = 0;
-            if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof(wait), &tag, sizeof(tag), &ret, NULL) && tag != 0) {
-                BATTERY_QUERY_INFORMATION bqi;
-                ZeroMemory(&bqi, sizeof(bqi));
-                bqi.BatteryTag = tag;
-                bqi.InformationLevel = BatteryInformation;
-                BATTERY_INFORMATION bi;
-                ZeroMemory(&bi, sizeof(bi));
-                if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_INFORMATION, &bqi, sizeof(bqi), &bi, sizeof(bi), &ret, NULL)) {
-                    if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity < 500000) out->fullMwh += bi.FullChargedCapacity;
-                    if (bi.DesignedCapacity > 0 && bi.DesignedCapacity < 500000) out->designMwh += bi.DesignedCapacity;
-                }
-                BATTERY_WAIT_STATUS bws;
-                ZeroMemory(&bws, sizeof(bws));
-                bws.BatteryTag = tag;
-                BATTERY_STATUS bs;
-                ZeroMemory(&bs, sizeof(bs));
-                if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_STATUS, &bws, sizeof(bws), &bs, sizeof(bs), &ret, NULL)) {
-                    out->present = 1;
-                    if (bs.PowerState & BATTERY_POWER_ON_LINE) out->acOnline = 1;
-                    if (bs.PowerState & BATTERY_CHARGING) out->charging = 1;
-                    if (bs.PowerState & BATTERY_DISCHARGING) out->discharging = 1;
-                    if (bs.Capacity != BATTERY_UNKNOWN_CAPACITY && bs.Capacity < 500000)
-                        out->remainingMwh += bs.Capacity;
-                    if (bs.Voltage != BATTERY_UNKNOWN_VOLTAGE && bs.Voltage > out->voltageMv)
-                        out->voltageMv = bs.Voltage;
-                    if (bs.Rate != BATTERY_UNKNOWN_RATE) {
-                        if (bs.Rate > 0) out->chargeRateMw += bs.Rate;
-                        else if (bs.Rate < 0) out->dischargeRateMw += -bs.Rate;
-                    }
-                }
-            }
-            CloseHandle(hb);
+    // Native IOCTL battery query using cached device handles (0 SetupDi churn, 0 WMI, <0.05 ms!)
+    EnsureBatteryHandles();
+    int hadFail = 0;
+    for (int i = 0; i < g_batHandleCount; i++) {
+        HANDLE hb = g_batHandles[i];
+        ULONG wait = 0, tag = 0, ret = 0;
+        if (!DeviceIoControl(hb, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof(wait), &tag, sizeof(tag), &ret, NULL) || tag == 0) {
+            hadFail = 1;
+            continue;
         }
-        SetupDiDestroyDeviceInfoList(hdev);
+        BATTERY_QUERY_INFORMATION bqi;
+        ZeroMemory(&bqi, sizeof(bqi));
+        bqi.BatteryTag = tag;
+        bqi.InformationLevel = BatteryInformation;
+        BATTERY_INFORMATION bi;
+        ZeroMemory(&bi, sizeof(bi));
+        if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_INFORMATION, &bqi, sizeof(bqi), &bi, sizeof(bi), &ret, NULL)) {
+            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity < 500000) out->fullMwh += bi.FullChargedCapacity;
+            if (bi.DesignedCapacity > 0 && bi.DesignedCapacity < 500000) out->designMwh += bi.DesignedCapacity;
+        }
+        BATTERY_WAIT_STATUS bws;
+        ZeroMemory(&bws, sizeof(bws));
+        bws.BatteryTag = tag;
+        BATTERY_STATUS bs;
+        ZeroMemory(&bs, sizeof(bs));
+        if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_STATUS, &bws, sizeof(bws), &bs, sizeof(bs), &ret, NULL)) {
+            out->present = 1;
+            if (bs.PowerState & BATTERY_POWER_ON_LINE) out->acOnline = 1;
+            if (bs.PowerState & BATTERY_CHARGING) out->charging = 1;
+            if (bs.PowerState & BATTERY_DISCHARGING) out->discharging = 1;
+            if (bs.Capacity != BATTERY_UNKNOWN_CAPACITY && bs.Capacity < 500000)
+                out->remainingMwh += bs.Capacity;
+            if (bs.Voltage != BATTERY_UNKNOWN_VOLTAGE && bs.Voltage > out->voltageMv)
+                out->voltageMv = bs.Voltage;
+            if (bs.Rate != BATTERY_UNKNOWN_RATE) {
+                if (bs.Rate > 0) out->chargeRateMw += bs.Rate;
+                else if (bs.Rate < 0) out->dischargeRateMw += -bs.Rate;
+            }
+        }
     }
+    if (hadFail && g_batHandleCount > 0) CloseBatteryHandles();
 
     if (out->percent < 0 && out->fullMwh > 0 && out->remainingMwh > 0) {
         out->percent = (int)((out->remainingMwh * 100ULL + out->fullMwh / 2) / out->fullMwh);
@@ -7391,41 +7464,61 @@ static void CollectBatteryTelemetry(BatTelemetry* out) {
         out->hasEta = 1;
     }
 
-    // TPFanControl.ini
+    // TPFanControl.ini (timestamp-cached to avoid repeated CreateFile/ReadFile/malloc)
+    static FILETIME s_batIniLw = {0, 0};
+    static int s_batIniFound = 0, s_batIniAct = -1, s_batIniMan = -1, s_batIniExit = -1;
     wchar_t exe[MAX_PATH];
     if (FindTPFanControl(exe, MAX_PATH)) {
         wchar_t ini[MAX_PATH];
         lstrcpynW(ini, exe, MAX_PATH);
         wchar_t* sl = wcsrchr(ini, L'\\');
         if (sl) lstrcpynW(sl + 1, L"TPFanControl.ini", MAX_PATH - (int)(sl + 1 - ini));
-        HANDLE hf = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf != INVALID_HANDLE_VALUE) {
-            out->tpIniFound = 1;
-            DWORD sz = GetFileSize(hf, NULL);
-            if (sz > 0 && sz < 131072) {
-                char stackBuf[8192];
-                char* buf = (sz < sizeof(stackBuf)) ? stackBuf : (char*)malloc(sz + 1);
-                if (buf) {
-                    DWORD rd = 0;
-                    ReadFile(hf, buf, sz, &rd, NULL);
-                    buf[rd] = '\0';
-                    char* line = buf;
-                    while (*line) {
-                        while (*line == ' ' || *line == '\t') line++;
-                        if (strncmp(line, "Active=", 7) == 0) out->tpActiveCode = atoi(line + 7);
-                        else if (strncmp(line, "ManFanSpeed=", 12) == 0) out->tpManLevel = atoi(line + 12);
-                        else if (strncmp(line, "ManModeExit=", 12) == 0) out->tpManExit = atoi(line + 12);
-                        char* nl = strchr(line, '\n');
-                        if (!nl) break;
-                        line = nl + 1;
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(ini, GetFileExInfoStandard, &fad)) {
+            if (s_batIniFound &&
+                fad.ftLastWriteTime.dwLowDateTime == s_batIniLw.dwLowDateTime &&
+                fad.ftLastWriteTime.dwHighDateTime == s_batIniLw.dwHighDateTime) {
+                out->tpIniFound = 1;
+                out->tpActiveCode = s_batIniAct;
+                out->tpManLevel = s_batIniMan;
+                out->tpManExit = s_batIniExit;
+            } else {
+                HANDLE hf = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    s_batIniFound = 1;
+                    s_batIniAct = -1; s_batIniMan = -1; s_batIniExit = -1;
+                    DWORD sz = fad.nFileSizeLow;
+                    if (fad.nFileSizeHigh == 0 && sz > 0 && sz < 131072) {
+                        char stackBuf[8192];
+                        char* buf = (sz < sizeof(stackBuf)) ? stackBuf : (char*)malloc(sz + 1);
+                        if (buf) {
+                            DWORD rd = 0;
+                            ReadFile(hf, buf, sz, &rd, NULL);
+                            buf[rd] = '\0';
+                            char* line = buf;
+                            while (*line) {
+                                while (*line == ' ' || *line == '\t') line++;
+                                if (strncmp(line, "Active=", 7) == 0) s_batIniAct = atoi(line + 7);
+                                else if (strncmp(line, "ManFanSpeed=", 12) == 0) s_batIniMan = atoi(line + 12);
+                                else if (strncmp(line, "ManModeExit=", 12) == 0) s_batIniExit = atoi(line + 12);
+                                char* nl = strchr(line, '\n');
+                                if (!nl) break;
+                                line = nl + 1;
+                            }
+                            if (buf != stackBuf) free(buf);
+                        }
                     }
-                    if (buf != stackBuf) free(buf);
+                    CloseHandle(hf);
+                    s_batIniLw = fad.ftLastWriteTime;
+                    out->tpIniFound = 1;
+                    out->tpActiveCode = s_batIniAct;
+                    out->tpManLevel = s_batIniMan;
+                    out->tpManExit = s_batIniExit;
                 }
             }
-            CloseHandle(hf);
         }
     }
-    out->tpRunning = IsProcessRunningByName(L"TPFanControl.exe");
+    out->tpRunning = IsTPFanRunningFast();
     QueryTVicPortService(out->tvicState, sizeof(out->tvicState), &out->tvicActive);
 
     // Active Power Plan
@@ -7962,8 +8055,7 @@ static void ClipApplyFilter(void) {
     }
     if (g_hwndClipList) {
         SendMessageW(g_hwndClipList, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(g_hwndClipList, LB_RESETCONTENT, 0, 0);
-        for (int i = 0; i < g_clipFiltCount; i++) SendMessageW(g_hwndClipList, LB_ADDSTRING, 0, (LPARAM)L"");
+        SendMessageW(g_hwndClipList, LB_SETCOUNT, (WPARAM)g_clipFiltCount, 0);
         if (g_clipFiltCount > 0) SendMessageW(g_hwndClipList, LB_SETCURSEL, 0, 0);
         SendMessageW(g_hwndClipList, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(g_hwndClipList, NULL, TRUE);
@@ -8080,7 +8172,7 @@ static LRESULT CALLBACK ClipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_hwndClipSearch, WM_SETFONT, (WPARAM)g_fontFilter, TRUE);
             g_origClipSearchProc = (WNDPROC)SetWindowLongPtrW(g_hwndClipSearch, GWLP_WNDPROC, (LONG_PTR)ClipSearchProc);
             g_hwndClipList = CreateWindowExW(0, L"LISTBOX", L"",
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                 Px(12), Px(82), Px(596), Px(312), hwnd, (HMENU)(INT_PTR)ID_CLIP_LIST, g_hInst, NULL);
             SendMessageW(g_hwndClipList, LB_SETITEMHEIGHT, 0, Px(34));
             g_origClipListProc = (WNDPROC)SetWindowLongPtrW(g_hwndClipList, GWLP_WNDPROC, (LONG_PTR)ClipListProc);
@@ -8281,7 +8373,21 @@ static int g_emojiVisible = 0;
 static HWND g_emojiPrevHwnd = NULL;
 static RECT g_eRcTab[4], g_eRcWinEmoji;
 
+static wchar_t g_glyphHay[160][128];
+static int g_glyphHayReady = 0;
+
+static void EnsureGlyphHaystacks(void) {
+    if (g_glyphHayReady) return;
+    g_glyphHayReady = 1;
+    for (int i = 0; i < g_glyphCount && i < 160; i++) {
+        wchar_t tmp[128];
+        swprintf(tmp, 128, L"%s %s %s", g_glyphs[i].name, g_glyphs[i].cat, g_glyphs[i].kw);
+        ToLowerCopyW(tmp, g_glyphHay[i], 128);
+    }
+}
+
 static void EmojiApplyFilter(void) {
+    EnsureGlyphHaystacks();
     wchar_t qRaw[128] = L"", qLow[128] = L"";
     if (g_hwndEmojiSearch) GetWindowTextW(g_hwndEmojiSearch, qRaw, 128);
     ToLowerCopyW(qRaw, qLow, 128);
@@ -8290,9 +8396,7 @@ static void EmojiApplyFilter(void) {
     g_emojiFiltCount = 0;
     for (int i = 0; i < g_glyphCount && g_emojiFiltCount < 160; i++) {
         if (catFilter && wcscmp(g_glyphs[i].cat, catFilter) != 0) continue;
-        wchar_t hay[192];
-        swprintf(hay, 192, L"%s %s %s", g_glyphs[i].name, g_glyphs[i].cat, g_glyphs[i].kw);
-        int sc = FuzzyScoreW(hay, qLow);
+        int sc = FuzzyScoreW(g_glyphHay[i], qLow);
         if (sc >= 0) {
             g_emojiFiltIdx[g_emojiFiltCount] = i;
             scores[g_emojiFiltCount] = sc;
@@ -8311,8 +8415,7 @@ static void EmojiApplyFilter(void) {
     }
     if (g_hwndEmojiList) {
         SendMessageW(g_hwndEmojiList, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(g_hwndEmojiList, LB_RESETCONTENT, 0, 0);
-        for (int i = 0; i < g_emojiFiltCount; i++) SendMessageW(g_hwndEmojiList, LB_ADDSTRING, 0, (LPARAM)L"");
+        SendMessageW(g_hwndEmojiList, LB_SETCOUNT, (WPARAM)g_emojiFiltCount, 0);
         if (g_emojiFiltCount > 0) SendMessageW(g_hwndEmojiList, LB_SETCURSEL, 0, 0);
         SendMessageW(g_hwndEmojiList, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(g_hwndEmojiList, NULL, TRUE);
@@ -8429,7 +8532,7 @@ static LRESULT CALLBACK EmojiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_hwndEmojiSearch, WM_SETFONT, (WPARAM)g_fontFilter, TRUE);
             g_origEmojiSearchProc = (WNDPROC)SetWindowLongPtrW(g_hwndEmojiSearch, GWLP_WNDPROC, (LONG_PTR)EmojiSearchProc);
             g_hwndEmojiList = CreateWindowExW(0, L"LISTBOX", L"",
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                 Px(12), Px(82), Px(556), Px(322), hwnd, (HMENU)(INT_PTR)ID_EMOJI_LIST, g_hInst, NULL);
             SendMessageW(g_hwndEmojiList, LB_SETITEMHEIGHT, 0, Px(34));
             g_origEmojiListProc = (WNDPROC)SetWindowLongPtrW(g_hwndEmojiList, GWLP_WNDPROC, (LONG_PTR)EmojiListProc);
@@ -8535,6 +8638,12 @@ static void ClosePinWindow(void) {
     if (!g_pinVisible) return;
     g_pinVisible = 0;
     ShowWindow(g_hwndPin, SW_HIDE);
+    if (g_pinMemDc) {
+        if (g_pinMemOldBmp) SelectObject(g_pinMemDc, g_pinMemOldBmp);
+        DeleteDC(g_pinMemDc);
+        g_pinMemDc = NULL;
+        g_pinMemOldBmp = NULL;
+    }
     if (g_pinBmp) { DeleteObject(g_pinBmp); g_pinBmp = NULL; }
     TrimWorkingSet();
 }
@@ -8584,6 +8693,12 @@ static void PinClipboardImage(void) {
     if (!hCopy) {
         ShowNativeToast(L"Pin", L"No image in clipboard.", COL_AMBER, 2000);
         return;
+    }
+    if (g_pinMemDc) {
+        if (g_pinMemOldBmp) SelectObject(g_pinMemDc, g_pinMemOldBmp);
+        DeleteDC(g_pinMemDc);
+        g_pinMemDc = NULL;
+        g_pinMemOldBmp = NULL;
     }
     if (g_pinBmp) DeleteObject(g_pinBmp);
     g_pinBmp = hCopy;
@@ -8654,12 +8769,14 @@ static LRESULT CALLBACK PinProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetDCBrushColor(hdc, COL_ACCENT);
             FillRect(hdc, &rc, dcBr);
             if (g_pinBmp) {
-                HDC mem = CreateCompatibleDC(hdc);
-                HBITMAP old = (HBITMAP)SelectObject(mem, g_pinBmp);
-                SetStretchBltMode(hdc, HALFTONE);
-                StretchBlt(hdc, b, b, rc.right - b * 2, rc.bottom - b * 2, mem, 0, 0, g_pinOrigW, g_pinOrigH, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteDC(mem);
+                if (!g_pinMemDc) {
+                    g_pinMemDc = CreateCompatibleDC(hdc);
+                    if (g_pinMemDc) g_pinMemOldBmp = (HBITMAP)SelectObject(g_pinMemDc, g_pinBmp);
+                }
+                if (g_pinMemDc) {
+                    SetStretchBltMode(hdc, HALFTONE);
+                    StretchBlt(hdc, b, b, rc.right - b * 2, rc.bottom - b * 2, g_pinMemDc, 0, 0, g_pinOrigW, g_pinOrigH, SRCCOPY);
+                }
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -8988,6 +9105,18 @@ static void FreeGdiResources(void) {
     BackBufFree(&g_bbEmoji);
     BackBufFree(&g_bbToast);
     BackBufFree(&g_bbCal);
+    BackBufFree(&g_bbTools);
+    if (g_pinMemDc) {
+        if (g_pinMemOldBmp) SelectObject(g_pinMemDc, g_pinMemOldBmp);
+        DeleteDC(g_pinMemDc);
+        g_pinMemDc = NULL;
+        g_pinMemOldBmp = NULL;
+    }
+    CloseBatteryHandles();
+    if (g_tpCachedProc) { CloseHandle(g_tpCachedProc); g_tpCachedProc = NULL; }
+    if (g_svcTvicHandle) { CloseServiceHandle(g_svcTvicHandle); g_svcTvicHandle = NULL; }
+    if (g_scmHandle) { CloseServiceHandle(g_scmHandle); g_scmHandle = NULL; }
+    if (g_hNightLightKey) { RegCloseKey(g_hNightLightKey); g_hNightLightKey = NULL; }
     if (g_fontBar) DeleteObject(g_fontBar);
     if (g_fontIcon) DeleteObject(g_fontIcon);
     if (g_fontHead) DeleteObject(g_fontHead);

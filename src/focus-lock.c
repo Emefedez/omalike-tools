@@ -56,8 +56,44 @@ static RECT g_rcAllBtn;
 static RECT g_rcNoneBtn;
 
 static HFONT g_fontUi = NULL, g_fontTitle = NULL, g_fontSub = NULL;
-static HBRUSH g_brBg = NULL, g_brCard = NULL, g_brHover = NULL, g_brSel = NULL, g_brAccent = NULL;
-static HPEN g_penBorder = NULL, g_penAccent = NULL;
+static HBRUSH g_brBg = NULL, g_brCard = NULL;
+static HPEN g_penAccent = NULL;
+
+// Persistent backbuffer (zero CreateCompatibleDC/Bitmap churn per paint)
+static HDC g_bbDc = NULL;
+static HBITMAP g_bbBmp = NULL;
+static HBITMAP g_bbOldBmp = NULL;
+static int g_bbW = 0, g_bbH = 0;
+
+static HDC EnsureBackBuf(HDC hdcOut, int w, int h) {
+    if (w <= 0 || h <= 0) return NULL;
+    if (g_bbDc && g_bbBmp && g_bbW == w && g_bbH == h) return g_bbDc;
+    if (g_bbDc) {
+        if (g_bbOldBmp) SelectObject(g_bbDc, g_bbOldBmp);
+        if (g_bbBmp) DeleteObject(g_bbBmp);
+        g_bbBmp = NULL;
+        g_bbOldBmp = NULL;
+    } else {
+        g_bbDc = CreateCompatibleDC(hdcOut);
+        if (!g_bbDc) return NULL;
+    }
+    g_bbBmp = CreateCompatibleBitmap(hdcOut, w, h);
+    if (!g_bbBmp) return NULL;
+    g_bbOldBmp = (HBITMAP)SelectObject(g_bbDc, g_bbBmp);
+    g_bbW = w;
+    g_bbH = h;
+    return g_bbDc;
+}
+
+static void FreeBackBuf(void) {
+    if (g_bbDc) {
+        if (g_bbOldBmp) SelectObject(g_bbDc, g_bbOldBmp);
+        if (g_bbBmp) DeleteObject(g_bbBmp);
+        DeleteDC(g_bbDc);
+    }
+    g_bbDc = NULL; g_bbBmp = NULL; g_bbOldBmp = NULL;
+    g_bbW = 0; g_bbH = 0;
+}
 
 static int Px(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -192,24 +228,21 @@ static int VisibleRows(const RECT* rc) {
 }
 
 static void DrawRound(HDC hdc, const RECT* rc, int r, COLORREF fill, COLORREF border) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HBRUSH obr = (HBRUSH)SelectObject(hdc, br);
-    HPEN op = (HPEN)SelectObject(hdc, pen);
+    HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(DC_BRUSH));
+    HPEN op = (HPEN)SelectObject(hdc, GetStockObject(DC_PEN));
+    SetDCBrushColor(hdc, fill);
+    SetDCPenColor(hdc, border);
     RoundRect(hdc, rc->left, rc->top, rc->right, rc->bottom, r, r);
     SelectObject(hdc, op);
     SelectObject(hdc, obr);
-    DeleteObject(pen);
-    DeleteObject(br);
 }
 
 static void PaintPicker(HWND hwnd, HDC hdcOut) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
-    HDC hdc = CreateCompatibleDC(hdcOut);
-    HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
-    HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+    HDC hdc = EnsureBackBuf(hdcOut, w, h);
+    if (!hdc) return;
 
     FillRect(hdc, &rc, g_brBg);
     FrameRect(hdc, &rc, g_brCard);
@@ -311,9 +344,6 @@ static void PaintPicker(HWND hwnd, HDC hdcOut) {
     DrawTextW(hdc, L"Space/Click toggle  Enter lock  Esc cancel", -1, &rHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(hdc);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -432,10 +462,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     g_fontSub   = CreateFontW(-Px(11), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_brBg      = CreateSolidBrush(COL_BG);
     g_brCard    = CreateSolidBrush(COL_CARD);
-    g_brHover   = CreateSolidBrush(COL_HOVER);
-    g_brSel     = CreateSolidBrush(COL_SEL);
-    g_brAccent  = CreateSolidBrush(COL_ACCENT);
-    g_penBorder = CreatePen(PS_SOLID, 1, COL_BORDER);
     g_penAccent = CreatePen(PS_SOLID, 1, COL_ACCENT);
 
     WNDCLASSEXW wc = { sizeof(wc) };
@@ -468,9 +494,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         DispatchMessageW(&msg);
     }
 
+    FreeBackBuf();
     DeleteObject(g_fontTitle); DeleteObject(g_fontUi); DeleteObject(g_fontSub);
-    DeleteObject(g_brBg); DeleteObject(g_brCard); DeleteObject(g_brHover);
-    DeleteObject(g_brSel); DeleteObject(g_brAccent);
-    DeleteObject(g_penBorder); DeleteObject(g_penAccent);
+    DeleteObject(g_brBg); DeleteObject(g_brCard);
+    DeleteObject(g_penAccent);
     return 0;
 }
