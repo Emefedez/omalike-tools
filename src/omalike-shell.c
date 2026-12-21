@@ -142,7 +142,7 @@ static HFONT g_fontSub = NULL;
 static HFONT g_fontFilter = NULL;
 
 // Cached static glyph/label sizes (measured once in InitGdiResources)
-static SIZE g_szMenu = {0}, g_szApps = {0}, g_szCtrl = {0}, g_szLock = {0}, g_szUnlock = {0};
+static SIZE g_szMenu = {0}, g_szTools = {0}, g_szApps = {0}, g_szCtrl = {0}, g_szLock = {0}, g_szUnlock = {0};
 static int g_fontBarCy = 0;
 
 // Persistent double-buffer surface to eliminate CreateCompatibleDC/Bitmap churn per frame
@@ -241,6 +241,20 @@ static void TrimWorkingSet(void) {
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
+// Coalescable idle timer helper (lets Windows keep CPU cores in deep C-states)
+typedef UINT_PTR (WINAPI *PFN_SetCoalescableTimer)(HWND, UINT_PTR, UINT, TIMERPROC, ULONG);
+static UINT_PTR SetIdleTimer(HWND hwnd, UINT_PTR id, UINT elapseMs, ULONG tolMs) {
+    static PFN_SetCoalescableTimer pfn = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) pfn = (PFN_SetCoalescableTimer)GetProcAddress(u32, "SetCoalescableTimer");
+        resolved = 1;
+    }
+    if (pfn) return pfn(hwnd, id, elapseMs, NULL, tolMs);
+    return SetTimer(hwnd, id, elapseMs, NULL);
+}
+
 // ---------------- Data Structures ----------------
 #define MAX_WS 24
 #define MAX_WINS 128
@@ -313,11 +327,11 @@ static int g_focusLocked = 0;
 static int g_appBarReg = 0;
 static int g_barHeight = 24;
 
-static RECT g_rcMenu, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat, g_rcTopClock;
+static RECT g_rcMenu, g_rcTools, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat, g_rcTopClock;
 static RECT g_rcStrip, g_rcMediaPrev, g_rcMediaPlay, g_rcMediaNext, g_rcTopVol, g_rcTopNet;
 static char g_hoverId[48] = "";
 enum {
-    HOV_NONE = 0, HOV_MENU, HOV_APPS, HOV_CPU, HOV_MEM, HOV_BAT, HOV_FOCUS, HOV_CTRL, HOV_WS, HOV_EXT,
+    HOV_NONE = 0, HOV_MENU, HOV_TOOLS, HOV_APPS, HOV_CPU, HOV_MEM, HOV_BAT, HOV_FOCUS, HOV_CTRL, HOV_WS, HOV_EXT,
     HOV_MEDIA_PREV, HOV_MEDIA_PLAY, HOV_MEDIA_NEXT, HOV_VOL, HOV_NET
 };
 static int g_hoverKind = HOV_NONE;
@@ -504,6 +518,9 @@ static int g_ctrlOnAc = 1;
 static int g_ctrlBatPct = 100;
 static int g_ctrlBatCharging = 0;
 static int g_ctrlFanMode = -1;   // 0=BIOS, 1=Smart, 2=Quiet, 3=Cool, 4=Manual, 5=Max, -1=Unknown
+static int g_ctrlNightLightOn = -1; // -1=unknown/missing, 0=OFF, 1=ON
+static int g_statsTimerOnBat = -1;  // tracks AC/battery timer cadence
+static int g_trimmedAfterBoot = 0;
 static RECT g_ctrlTabRects[CTRL_TAB_COUNT];
 static RECT g_ctrlItemRects[CTRL_MAX_ITEMS];
 static DWORD g_dwellStart = 0;
@@ -633,6 +650,75 @@ static void AdjustBrightness(int delta) {
         L"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1;Brightness=[byte]$n}|Out-Null}\"",
         delta);
     LaunchHidden(L"powershell.exe", args);
+}
+
+// Native Windows 10/11 Night Light toggle via CloudStore registry binary value
+static const wchar_t* K_NIGHTLIGHT_KEY =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\"
+    L"default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
+
+static int IsNightLightOn(void) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, K_NIGHTLIGHT_KEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return -1;
+    BYTE buf[128];
+    DWORD type = 0, cb = sizeof(buf);
+    LONG rc = RegQueryValueExW(hKey, L"Data", NULL, &type, buf, &cb);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb < 25) return -1;
+    if (buf[23] == 0x10 && buf[24] == 0x00) return 1;
+    if (buf[23] == 0x10 && buf[24] == 0x01) return 0;
+    if (cb >= 41 && buf[18] == 0x13) return 0;
+    return -1;
+}
+
+static int ToggleNightLight(void) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, K_NIGHTLIGHT_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
+        return 0;
+    BYTE buf[128];
+    DWORD type = 0, cb = sizeof(buf);
+    LONG rc = RegQueryValueExW(hKey, L"Data", NULL, &type, buf, &cb);
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb < 25 || cb > sizeof(buf) - 4) {
+        RegCloseKey(hKey);
+        return 0;
+    }
+
+    int newState = -1;
+    if (buf[23] == 0x10 && buf[24] == 0x00) {
+        // ON -> OFF (remove 0x10 0x00 at offset 23, decrement payload len byte 18)
+        memmove(buf + 23, buf + 25, cb - 25);
+        cb -= 2;
+        if (buf[18] == 0x15) buf[18] = 0x13;
+        newState = 0;
+    } else if (buf[23] == 0x10 && buf[24] == 0x01) {
+        // Alternate OFF -> ON
+        buf[24] = 0x00;
+        newState = 1;
+    } else if (cb >= 41 && buf[18] == 0x13) {
+        // OFF -> ON (insert 0x10 0x00 at offset 23, increment payload len byte 18)
+        memmove(buf + 25, buf + 23, cb - 23);
+        buf[23] = 0x10;
+        buf[24] = 0x00;
+        cb += 2;
+        buf[18] = 0x15;
+        newState = 1;
+    } else {
+        RegCloseKey(hKey);
+        return 0;
+    }
+
+    // Increment 5-byte LEB128 timestamp bytes [10..13] safely so CloudStore picks up the change
+    for (int i = 10; i < 14; i++) {
+        if (buf[i] != 0xFF) { buf[i]++; break; }
+        buf[i] = 0x80;
+    }
+
+    rc = RegSetValueExW(hKey, L"Data", 0, REG_BINARY, buf, cb);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS) return 0;
+    g_ctrlNightLightOn = newState;
+    return 1;
 }
 
 static wchar_t g_cachedTpFanPath[MAX_PATH] = L"";
@@ -1844,13 +1930,16 @@ static void AudioFormatCached(void) {
     }
 }
 
-static void AudioRefreshState(void) {
+static int AudioRefreshState(void) {
     IAudioEndpointVolume* pVol = AudioEnsureEndpoint();
     if (!pVol) {
-        g_volPct = -1;
-        g_volMuted = 0;
-        AudioFormatCached();
-        return;
+        if (g_volPct != -1 || g_volMuted != 0) {
+            g_volPct = -1;
+            g_volMuted = 0;
+            AudioFormatCached();
+            return 1;
+        }
+        return 0;
     }
     float level = 0.0f;
     BOOL muted = FALSE;
@@ -1860,26 +1949,37 @@ static void AudioRefreshState(void) {
         AudioFreeEndpoint();
         pVol = AudioEnsureEndpoint();
         if (!pVol) {
-            g_volPct = -1;
-            g_volMuted = 0;
-            AudioFormatCached();
-            return;
+            if (g_volPct != -1 || g_volMuted != 0) {
+                g_volPct = -1;
+                g_volMuted = 0;
+                AudioFormatCached();
+                return 1;
+            }
+            return 0;
         }
         hr1 = IAudioEndpointVolume_GetMasterVolumeLevelScalar(pVol, &level);
         hr2 = IAudioEndpointVolume_GetMute(pVol, &muted);
         if (FAILED(hr1) || FAILED(hr2)) {
-            g_volPct = -1;
-            g_volMuted = 0;
-            AudioFormatCached();
-            return;
+            if (g_volPct != -1 || g_volMuted != 0) {
+                g_volPct = -1;
+                g_volMuted = 0;
+                AudioFormatCached();
+                return 1;
+            }
+            return 0;
         }
     }
     int pct = (int)(level * 100.0f + 0.5f);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    g_volPct = pct;
-    g_volMuted = muted ? 1 : 0;
-    AudioFormatCached();
+    int m = muted ? 1 : 0;
+    if (pct != g_volPct || m != g_volMuted) {
+        g_volPct = pct;
+        g_volMuted = m;
+        AudioFormatCached();
+        return 1;
+    }
+    return 0;
 }
 
 static void AudioSetVolumePct(int pct) {
@@ -2169,7 +2269,8 @@ static void ToggleWarpAsync(void) {
 }
 
 // ---------------- System Stats (Zero PerformanceCounter) ----------------
-static void UpdateSystemStats(void) {
+static int UpdateSystemStats(void) {
+    int changed = 0;
     // Clock (reformat only when hh:mm:ss changes)
     static const wchar_t* DAYS[7] = { L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat" };
     SYSTEMTIME st;
@@ -2180,6 +2281,7 @@ static void UpdateSystemStats(void) {
         g_prevClockHr = st.wHour;
         wsprintfW(g_clockText, L"%s %02d:%02d:%02d", DAYS[st.wDayOfWeek % 7], st.wHour, st.wMinute, st.wSecond);
         g_clockTxtW = 0; // invalidate cached width
+        changed = 1;
     }
 
     // CPU % via GetSystemTimes
@@ -2207,6 +2309,7 @@ static void UpdateSystemStats(void) {
             g_prevCpuPct = g_cpuPct;
             wsprintfW(g_cpuTxt, L"CPU %d%%", g_cpuPct);
             g_cpuTxtW = 0;
+            changed = 1;
         }
     }
 
@@ -2221,6 +2324,7 @@ static void UpdateSystemStats(void) {
             g_prevMemTenths = tenths;
             swprintf(g_memTxt, 48, L"%.1f/%.1fG", g_memUsedG, g_memTotalG);
             g_memTxtW = 0;
+            changed = 1;
         }
     }
 
@@ -2228,16 +2332,25 @@ static void UpdateSystemStats(void) {
     SYSTEM_POWER_STATUS sps;
     if (GetSystemPowerStatus(&sps)) {
         if (sps.BatteryLifePercent <= 100) g_batPct = sps.BatteryLifePercent;
-        g_batCharging = (sps.ACLineStatus == 1) || ((sps.BatteryFlag & 8) != 0);
+        int chg = (sps.ACLineStatus == 1) || ((sps.BatteryFlag & 8) != 0);
+        if (chg != g_batCharging) { g_batCharging = chg; changed = 1; }
         if (g_batPct != g_prevBatPct) {
             g_prevBatPct = g_batPct;
             wsprintfW(g_batTxt, L"%d%%", g_batPct);
             g_batTxtW = 0;
+            changed = 1;
+        }
+        int onBat = (sps.ACLineStatus == 0) ? 1 : 0;
+        if (g_hwndBar && onBat != g_statsTimerOnBat) {
+            g_statsTimerOnBat = onBat;
+            if (onBat) SetIdleTimer(g_hwndBar, TIMER_STATS, 3000, 1000);
+            else       SetIdleTimer(g_hwndBar, TIMER_STATS, 1000, 500);
         }
     }
 
     // Master Volume (Core Audio IAudioEndpointVolume — zero subprocess, zero extra thread)
-    AudioRefreshState();
+    if (AudioRefreshState()) changed = 1;
+    return changed;
 }
 
 // ---------------- Lightweight TopBar Extensions ----------------
@@ -2605,6 +2718,7 @@ static void DrawTextCell(HDC hdc, HFONT font, const wchar_t* text, RECT* rc, COL
 static const char* BarHitTest(int x, int y) {
     POINT pt = { x, y };
     if (PtInRect(&g_rcMenu, pt)) return "menu";
+    if (PtInRect(&g_rcTools, pt)) return "tools";
     if (PtInRect(&g_rcApps, pt)) return "apps";
     if (PtInRect(&g_rcTopCpu, pt)) return "cpu";
     if (PtInRect(&g_rcTopMem, pt)) return "mem";
@@ -2646,6 +2760,7 @@ static const char* BarHitTest(int x, int y) {
 static void ParseHoverState(const char* id) {
     if (!id || !id[0]) { g_hoverKind = HOV_NONE; g_hoverIdx = -1; return; }
     if (strcmp(id, "menu") == 0)       { g_hoverKind = HOV_MENU; g_hoverIdx = -1; }
+    else if (strcmp(id, "tools") == 0) { g_hoverKind = HOV_TOOLS; g_hoverIdx = -1; }
     else if (strcmp(id, "apps") == 0)  { g_hoverKind = HOV_APPS; g_hoverIdx = -1; }
     else if (strcmp(id, "cpu") == 0)   { g_hoverKind = HOV_CPU; g_hoverIdx = -1; }
     else if (strcmp(id, "mem") == 0)   { g_hoverKind = HOV_MEM; g_hoverIdx = -1; }
@@ -2718,7 +2833,18 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
     int menuW = g_szMenu.cx + Px(10);
     g_rcMenu.left = padX; g_rcMenu.top = 0; g_rcMenu.right = padX + menuW; g_rcMenu.bottom = h;
     DrawTextCellFastSz(hdc, menuTxt, 1, g_szMenu.cx, g_szMenu.cy, &g_rcMenu, (hKind == HOV_MENU) ? COL_CYAN : COL_ACCENT, DT_CENTER);
-    int lx = g_rcMenu.right + Px(4);
+    int lx = g_rcMenu.right + Px(2);
+
+    // Left: Quick Tools dropdown button (1-click access to Clipboard/Emoji/OCR/Pin/Focus/Battery/Calendar)
+    const wchar_t* toolsTxt = L"\u229E";
+    int toolsW = g_szTools.cx + Px(10);
+    g_rcTools.left = lx; g_rcTools.top = 0; g_rcTools.right = lx + toolsW; g_rcTools.bottom = h;
+    if (hKind == HOV_TOOLS) {
+        RECT pill = { g_rcTools.left, Px(3), g_rcTools.right, h - Px(3) };
+        FillRect(hdc, &pill, g_brCard);
+    }
+    DrawTextCellFastSz(hdc, toolsTxt, 1, g_szTools.cx, g_szTools.cy, &g_rcTools, (hKind == HOV_TOOLS) ? COL_CYAN : COL_TITLE, DT_CENTER);
+    lx = g_rcTools.right + Px(4);
 
     // Right: Gear + Focus lock (still with g_fontIcon selected!)
     int rx = w - padX;
@@ -3165,15 +3291,70 @@ static int IsProcessElevated(void);
 static void RestartAsAdmin(void);
 static void ForceForegroundWindow(HWND hwnd);
 
+static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 3001, L"Clipboard History\tWin+Shift+V");
+    AppendMenuW(menu, MF_STRING, 3002, L"Emoji && Glyphs");
+    AppendMenuW(menu, MF_STRING, 3003, L"OCR Clipboard Image");
+    AppendMenuW(menu, MF_STRING, 3004, L"Pin Clipboard Image");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 3005, L"Focus Lock (25m)");
+    AppendMenuW(menu, MF_STRING, 3006, L"Battery && Fan Health");
+    AppendMenuW(menu, MF_STRING, 3007, L"Calendar");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 3008, L"All Apps (Expose)");
+    AppendMenuW(menu, MF_STRING, 3009, L"Terminal Switcher");
+    AppendMenuW(menu, MF_STRING, 3010, L"T480s Control");
+
+    POINT pt;
+    if (anchor && anchor->right > anchor->left) {
+        pt.x = anchor->left;
+        pt.y = anchor->bottom;
+        ClientToScreen(owner, &pt);
+    } else {
+        GetCursorPos(&pt);
+    }
+    SetForegroundWindow(owner);
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(menu);
+    switch (cmd) {
+        case 3001: ToggleClipboardPicker(); break;
+        case 3002: ToggleEmojiPicker(); break;
+        case 3003: OcrClipboardImage(); break;
+        case 3004: PinClipboardImage(); break;
+        case 3005: {
+            int locked = 0;
+            EnterCriticalSection(&g_stateLock);
+            locked = g_focusLocked;
+            LeaveCriticalSection(&g_stateLock);
+            wchar_t exe[MAX_PATH];
+            wsprintfW(exe, L"%s\\focus-lock.exe", g_configDir);
+            LaunchHidden(exe, locked ? L"stop" : L"prompt");
+            break;
+        }
+        case 3006: ToggleBatteryFlyout(); break;
+        case 3007: ToggleCalendarPopup(); break;
+        case 3008: ToggleExpose(); break;
+        case 3009: ToggleTermSwitcher(); break;
+        case 3010: ToggleControl(); break;
+    }
+}
+
 static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_CREATE:
+        case WM_CREATE: {
             RegisterAppBar(hwnd);
             AddClipboardFormatListener(hwnd);
-            SetTimer(hwnd, TIMER_STATS, 1000, NULL);
-            SetTimer(hwnd, TIMER_HOTBAR, 150, NULL);
-            SetTimer(hwnd, TIMER_START_WATCH, 120, NULL);
+            SYSTEM_POWER_STATUS sps;
+            int onBat = (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0) ? 1 : 0;
+            g_statsTimerOnBat = onBat;
+            if (onBat) SetIdleTimer(hwnd, TIMER_STATS, 3000, 1000);
+            else       SetIdleTimer(hwnd, TIMER_STATS, 1000, 500);
+            SetIdleTimer(hwnd, TIMER_HOTBAR, 200, 150);
+            SetIdleTimer(hwnd, TIMER_START_WATCH, 200, 150);
             return 0;
+        }
 
         case WM_CLIPBOARDUPDATE:
             ClipboardCaptureCurrent();
@@ -3181,8 +3362,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_TIMER:
             if (wp == TIMER_STATS) {
-                UpdateSystemStats();
-                InvalidateTopBar();
+                if (UpdateSystemStats()) InvalidateTopBar();
             } else if (wp == TIMER_HOTBAR) {
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
@@ -3276,6 +3456,10 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_NET_UPDATED:
             InvalidateTopBar();
             if (g_quickVisible && g_hwndQuick) InvalidateRect(g_hwndQuick, NULL, FALSE);
+            if (!g_trimmedAfterBoot) {
+                g_trimmedAfterBoot = 1;
+                TrimWorkingSet();
+            }
             return 0;
 
         case WM_APP_TOGGLE_CTRL:
@@ -3411,6 +3595,12 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (strcmp(id, "bat") == 0) {
                 HideBatteryFlyout();
                 PostMessageW(hwnd, WM_APP_OPEN_CTRL_PAGE, 1, 0);
+            } else if (strcmp(id, "menu") == 0) {
+                ShowToolsQuickMenu(hwnd, &g_rcMenu);
+            } else if (strcmp(id, "apps") == 0) {
+                ShowToolsQuickMenu(hwnd, &g_rcApps);
+            } else if (strcmp(id, "tools") == 0) {
+                ShowToolsQuickMenu(hwnd, &g_rcTools);
             }
             return 0;
         }
@@ -3420,6 +3610,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const char* id = BarHitTest(x, y);
             if (strcmp(id, "menu") == 0 || strcmp(id, "ctrl") == 0) {
                 ToggleControl();
+            } else if (strcmp(id, "tools") == 0) {
+                ShowToolsQuickMenu(hwnd, &g_rcTools);
             } else if (strcmp(id, "apps") == 0) {
                 ToggleExpose();
             } else if (strcmp(id, "cpu") == 0) {
@@ -3521,6 +3713,7 @@ enum {
     ACT_NONE = 0,
     ACT_TRANSP, ACT_FOCUSLOCK, ACT_EXPOSE,
     ACT_TERM_SWITCH, ACT_TABACRITTY, ACT_TABACRITTY_ADMIN,
+    ACT_CLIPBOARD, ACT_EMOJI, ACT_OCR, ACT_PIN, ACT_BATTERY,
     ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
     ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS,
     ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
@@ -3547,7 +3740,7 @@ static const CtrlItem g_pageFans[] = {
 };
 static const CtrlItem g_pageDisplay[] = {
     { L"1", L"Brightness & Monitor", L"slider",   -1, ACT_MON_PANEL },
-    { L"2", L"Night Light",          L"settings", -1, ACT_NIGHT },
+    { L"2", L"Night Light",          L"toggle",   -1, ACT_NIGHT },
     { L"3", L"Transparency",         L"toggle",   -1, ACT_TRANSP },
     { L"4", L"Display Settings",     L"system",   -1, ACT_DISPLAY_SETTINGS }
 };
@@ -3556,7 +3749,12 @@ static const CtrlItem g_pageApps[] = {
     { L"2", L"Terminal Switcher",   L"Win+Alt+Enter", -1, ACT_TERM_SWITCH },
     { L"3", L"Tabacritty",          L"shell",         -1, ACT_TABACRITTY },
     { L"4", L"Tabacritty (Admin)",  L"UAC",           -1, ACT_TABACRITTY_ADMIN },
-    { L"5", L"Focus Lock",          L"25m",           -1, ACT_FOCUSLOCK }
+    { L"5", L"Focus Lock",          L"25m",           -1, ACT_FOCUSLOCK },
+    { L"6", L"Clipboard History",   L"Win+Shift+V",   -1, ACT_CLIPBOARD },
+    { L"7", L"Emoji & Glyphs",      L"picker",        -1, ACT_EMOJI },
+    { L"8", L"OCR Clipboard Image", L"text",          -1, ACT_OCR },
+    { L"9", L"Pin Clipboard Image", L"float",         -1, ACT_PIN },
+    { L"0", L"Battery & Fan Health",L"flyout",        -1, ACT_BATTERY }
 };
 static const CtrlItem g_pageSystem[] = {
     { L"1", L"Toggle Taskbar",   L"Win+B", -1, ACT_TASKBAR },
@@ -3578,12 +3776,15 @@ static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
     { L"1", L"Power",   L"Power & Session",            g_pagePower,   5 },
     { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    7 },
     { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 4 },
-    { L"4", L"Apps",    L"Apps & Terminal",            g_pageApps,    5 },
+    { L"4", L"Apps",    L"Apps & Tools",               g_pageApps,   10 },
     { L"5", L"System",  L"System & Services",          g_pageSystem,  6 },
     { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   5 }
 };
 
 static void RefreshControlStatus(void) {
+    // 0. Live Night Light status (CloudStore registry binary read)
+    g_ctrlNightLightOn = IsNightLightOn();
+
     // 1. Live AC / Battery status (only when Control opens or updates)
     SYSTEM_POWER_STATUS sps;
     if (GetSystemPowerStatus(&sps)) {
@@ -3731,13 +3932,20 @@ static void RunControlAction(int act) {
         case ACT_TERM_SWITCH: ToggleTermSwitcher(); break;
         case ACT_TABACRITTY:       LaunchTermProfile(L"ps"); break;
         case ACT_TABACRITTY_ADMIN: LaunchTermProfile(L"ps-admin"); break;
+        case ACT_CLIPBOARD:   ToggleClipboardPicker(); break;
+        case ACT_EMOJI:       ToggleEmojiPicker(); break;
+        case ACT_OCR:         OcrClipboardImage(); break;
+        case ACT_PIN:         PinClipboardImage(); break;
+        case ACT_BATTERY:     ToggleBatteryFlyout(); break;
         case ACT_RESTART_ADMIN:    RestartAsAdmin(); break;
         case ACT_PWR_SAVER:   SetPowerScheme(&GUID_SAVER); g_ctrlPowerScheme = 0; break;
         case ACT_PWR_BAL:     SetPowerScheme(&GUID_BALANCED); g_ctrlPowerScheme = 1; break;
         case ACT_PWR_HIGH:    SetPowerScheme(&GUID_HIGH_PERF); g_ctrlPowerScheme = 2; break;
         case ACT_BRI_UP:      AdjustBrightness(10); break;
         case ACT_BRI_DN:      AdjustBrightness(-10); break;
-        case ACT_NIGHT:       ShellOpen(L"ms-settings:nightlight", NULL, NULL); break;
+        case ACT_NIGHT:
+            if (!ToggleNightLight()) ShellOpen(L"ms-settings:nightlight", NULL, NULL);
+            break;
         case ACT_MON_PANEL:   RunPsHidden(L"monitor-panel.ps1", L""); break;
         case ACT_DISPLAY_SETTINGS: ShellOpen(L"ms-settings:display", NULL, NULL); break;
         case ACT_FAN_BIOS:    SetFanMode("bios"); break;
@@ -3789,7 +3997,8 @@ static void SaveShellState(void);
 static int IsStickyCtrlAction(int act) {
     return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_EXT) ||
            (act >= ACT_PWR_SAVER && act <= ACT_PWR_HIGH) ||
-           (act >= ACT_FAN_BIOS && act <= ACT_FAN_MAX);
+           (act >= ACT_FAN_BIOS && act <= ACT_FAN_MAX) ||
+           (act == ACT_NIGHT);
 }
 
 static void ExecuteCtrlItem(const CtrlItem* item) {
@@ -4216,7 +4425,13 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Right status/hint pill
                 int act = pg->items[i].actionId;
                 RECT hnr = { rr.right - hintW - Px(10), y, rr.right - Px(10), y + rowH };
-                if (g_ctrlTab == 5) {
+                if (act == ACT_NIGHT && g_ctrlNightLightOn >= 0) {
+                    int on = (g_ctrlNightLightOn == 1);
+                    int pw = Px(46);
+                    RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
+                    FillRoundBox(hdc, &pill, Px(5), on ? COL_SEL : COL_CARD, on ? COL_AMBER : COL_BORDER, Px(1));
+                    DrawTextCell(hdc, g_fontSub, on ? L"ON" : L"OFF", &pill, on ? COL_AMBER : COL_MUTED, DT_CENTER);
+                } else if (g_ctrlTab == 5) {
                     int on = 0;
                     switch (act) {
                         case ACT_TOOL_TERM:    on = g_toolTermSwitcher; break;
@@ -6661,11 +6876,22 @@ static void HideNativeToast(void) {
     g_toastVisible = 0;
     ShowWindow(g_hwndToast, SW_HIDE);
     BackBufFree(&g_bbToast);
-    BackBufFree(&g_bbCal);
+}
+
+static HWND EnsureToastWindow(void) {
+    if (!g_hwndToast) {
+        g_hwndToast = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            L"OmarchyToastWnd", L"Toast",
+            WS_POPUP,
+            0, 0, Px(320), Px(70),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndToast;
 }
 
 static void ShowNativeToast(const wchar_t* title, const wchar_t* msg, COLORREF tone, int durationMs) {
-    if (!g_hwndToast) return;
+    if (!EnsureToastWindow()) return;
     lstrcpynW(g_toastTitle, title ? title : L"", 96);
     lstrcpynW(g_toastMsg, msg ? msg : L"", 256);
     g_toastTone = tone;
@@ -7019,8 +7245,21 @@ static void PositionBatteryFlyout(void) {
     SetWindowPos(g_hwndBat, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
+static HWND EnsureBatteryWindow(void) {
+    if (!g_hwndBat) {
+        g_hwndBat = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyBatteryWnd", L"Battery & ThinkPad Health",
+            WS_POPUP,
+            0, 0, Px(356), Px(468),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndBat;
+}
+
 static void ShowBatteryFlyout(void) {
     if (g_batVisible) { HideBatteryFlyout(); return; }
+    if (!EnsureBatteryWindow()) return;
     CollectBatteryTelemetry(&g_batData);
     g_batHover = BHOV_NONE;
     g_batVisible = 1;
@@ -7509,8 +7748,21 @@ static void ClipCommitIndex(int filtPos) {
     }
 }
 
+static HWND EnsureClipWindow(void) {
+    if (!g_hwndClip) {
+        g_hwndClip = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyClipWnd", L"Clipboard History",
+            WS_POPUP | WS_CLIPCHILDREN,
+            0, 0, Px(620), Px(430),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndClip;
+}
+
 static void ShowClipboardPicker(void) {
     if (g_clipVisible) { HideClipboardPicker(); return; }
+    if (!EnsureClipWindow()) return;
     ClipboardCaptureCurrent();
     g_clipPrevHwnd = GetForegroundWindow();
     int w = Px(620), h = Px(430);
@@ -7852,8 +8104,21 @@ static void OpenNativeWinEmojiPicker(void) {
     SendWinPeriod();
 }
 
+static HWND EnsureEmojiWindow(void) {
+    if (!g_hwndEmoji) {
+        g_hwndEmoji = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyEmojiWnd", L"Emoji & Glyphs",
+            WS_POPUP | WS_CLIPCHILDREN,
+            0, 0, Px(580), Px(440),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndEmoji;
+}
+
 static void ShowEmojiPicker(void) {
     if (g_emojiVisible) { HideEmojiPicker(); return; }
+    if (!EnsureEmojiWindow()) return;
     g_emojiPrevHwnd = GetForegroundWindow();
     int w = Px(580), h = Px(440);
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -8042,7 +8307,20 @@ static void SetPinScale(double newScale) {
     InvalidateRect(g_hwndPin, NULL, FALSE);
 }
 
+static HWND EnsurePinWindow(void) {
+    if (!g_hwndPin) {
+        g_hwndPin = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyPinWnd", L"Pinned Image",
+            WS_POPUP,
+            0, 0, Px(200), Px(160),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndPin;
+}
+
 static void PinClipboardImage(void) {
+    if (!EnsurePinWindow()) return;
     HBITMAP hCopy = NULL;
     int bw = 0, bh = 0;
     if (OpenClipboard(g_hwndBar)) {
@@ -8180,8 +8458,21 @@ static void HideCalendarPopup(void) {
     TrimWorkingSet();
 }
 
+static HWND EnsureCalWindow(void) {
+    if (!g_hwndCal) {
+        g_hwndCal = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmarchyCalWnd", L"Calendar",
+            WS_POPUP,
+            0, 0, Px(256), Px(248),
+            NULL, NULL, g_hInst, NULL);
+    }
+    return g_hwndCal;
+}
+
 static void ShowCalendarPopup(void) {
     if (g_calVisible) { HideCalendarPopup(); return; }
+    if (!EnsureCalWindow()) return;
     SYSTEMTIME st; GetLocalTime(&st);
     g_calYear = st.wYear;
     g_calMonth = st.wMonth;
@@ -8426,6 +8717,7 @@ static void InitGdiResources(void) {
     if (hdcM) {
         HFONT oldF = (HFONT)SelectObject(hdcM, g_fontIcon);
         GetTextExtentPoint32W(hdcM, L"\u2630", 1, &g_szMenu);
+    GetTextExtentPoint32W(hdcM, L"\u229E", 1, &g_szTools);
         GetTextExtentPoint32W(hdcM, L"\u2699", 1, &g_szCtrl);
         GetTextExtentPoint32W(hdcM, L"\U0001F512", lstrlenW(L"\U0001F512"), &g_szLock);
         GetTextExtentPoint32W(hdcM, L"\U0001F513", lstrlenW(L"\U0001F513"), &g_szUnlock);
@@ -8724,47 +9016,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         0, 0, Px(288), Px(236),
         NULL, NULL, hInst, NULL);
 
-    g_hwndBat = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        L"OmarchyBatteryWnd", L"Battery & ThinkPad Health",
-        WS_POPUP,
-        0, 0, Px(356), Px(468),
-        NULL, NULL, hInst, NULL);
-
-    g_hwndClip = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        L"OmarchyClipWnd", L"Clipboard History",
-        WS_POPUP | WS_CLIPCHILDREN,
-        0, 0, Px(620), Px(430),
-        NULL, NULL, hInst, NULL);
-
-    g_hwndEmoji = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        L"OmarchyEmojiWnd", L"Emoji & Glyphs",
-        WS_POPUP | WS_CLIPCHILDREN,
-        0, 0, Px(580), Px(440),
-        NULL, NULL, hInst, NULL);
-
-    g_hwndPin = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        L"OmarchyPinWnd", L"Pinned Image",
-        WS_POPUP,
-        0, 0, Px(200), Px(160),
-        NULL, NULL, hInst, NULL);
-
-    g_hwndToast = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-        L"OmarchyToastWnd", L"Toast",
-        WS_POPUP,
-        0, 0, Px(320), Px(70),
-        NULL, NULL, hInst, NULL);
-
-    g_hwndCal = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        L"OmarchyCalWnd", L"Calendar",
-        WS_POPUP,
-        0, 0, Px(256), Px(248),
-        NULL, NULL, hInst, NULL);
+    // Battery, Clipboard, Emoji, Pin, Toast, and Calendar windows are lazy-created
+    // on first use so startup avoids loading MSCTF / textinputframework / extra handles.
 
     AddTrayIcon(g_hwndBar);
 
