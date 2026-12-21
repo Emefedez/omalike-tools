@@ -16,6 +16,9 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <setupapi.h>
+#include <winioctl.h>
+#include <batclass.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,16 +43,27 @@
 #define WM_APP_TOGGLE_TERM     (WM_APP + 49)
 #define WM_APP_OPEN_CTRL_PAGE  (WM_APP + 50)
 #define WM_APP_NET_UPDATED     (WM_APP + 51)
+#define WM_APP_TOGGLE_BAT      (WM_APP + 52)
+#define WM_APP_TOGGLE_CLIP     (WM_APP + 53)
+#define WM_APP_TOGGLE_EMOJI    (WM_APP + 54)
+#define WM_APP_PIN_CLIP        (WM_APP + 55)
+#define WM_APP_OCR_CLIP        (WM_APP + 56)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
 #define TIMER_START_WATCH      3
 #define TIMER_PROCMON          4
+#define TIMER_BAT_FLYOUT       5
+#define TIMER_TOAST            6
 
 #define ID_TRAY_OPEN           1001
 #define ID_TRAY_QUIT           1002
 #define ID_EXPOSE_FILTER       2001
 #define ID_EXPOSE_LIST         2002
+#define ID_CLIP_SEARCH         2010
+#define ID_CLIP_LIST           2011
+#define ID_EMOJI_SEARCH        2020
+#define ID_EMOJI_LIST          2021
 
 // Tokyo Night Palette
 #define COL_BG      RGB(26, 27, 38)
@@ -63,6 +77,9 @@
 #define COL_MUTED2  RGB(115, 125, 165)
 #define COL_ACCENT  RGB(122, 162, 247)
 #define COL_CYAN    RGB(125, 207, 255)
+#define COL_GREEN   RGB(158, 206, 106)
+#define COL_AMBER   RGB(224, 175, 104)
+#define COL_PURPLE  RGB(187, 154, 247)
 #define COL_CRIT    RGB(247, 118, 142)
 
 // Power scheme GUIDs
@@ -76,6 +93,13 @@ static const GUID GUID_SAVER     = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0
 #define EV_EXPOSE_TOGGLE   L"Global\\OmarchyExposeToggle"
 #define EV_CTRL_STOP       L"Global\\OmarchyControlStop"
 #define EV_TERM_TOGGLE     L"Global\\OmarchyTermToggle"
+#define EV_BAT_TOGGLE      L"Global\\OmarchyBatteryToggle"
+#define EV_CLIP_TOGGLE     L"Global\\OmarchyClipboardToggle"
+#define EV_EMOJI_TOGGLE    L"Global\\OmarchyEmojiToggle"
+#define EV_PIN_CLIP        L"Global\\OmarchyPinClipboard"
+#define EV_OCR_CLIP        L"Global\\OmarchyOcrClipboard"
+
+static const GUID K_GUID_DEVCLASS_BATTERY = { 0x72631e54, 0x78a4, 0x11d0, { 0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a } };
 
 // ---------------- Globals ----------------
 static HINSTANCE g_hInst = NULL;
@@ -88,12 +112,26 @@ static HWND g_hwndExpose = NULL;
 static HWND g_hwndTerm = NULL;
 static HWND g_hwndProcMon = NULL;
 static HWND g_hwndQuick = NULL;
+static HWND g_hwndBat = NULL;
+static HWND g_hwndClip = NULL;
+static HWND g_hwndClipSearch = NULL;
+static HWND g_hwndClipList = NULL;
+static HWND g_hwndEmoji = NULL;
+static HWND g_hwndEmojiSearch = NULL;
+static HWND g_hwndEmojiList = NULL;
+static HWND g_hwndPin = NULL;
+static HWND g_hwndToast = NULL;
+static HWND g_hwndCal = NULL;
 static HWND g_hwndExpFilter = NULL;
 static HWND g_hwndExpList = NULL;
 static UINT g_msgTaskbarCreated = 0;
 
 static WNDPROC g_origFilterProc = NULL;
 static WNDPROC g_origListProc = NULL;
+static WNDPROC g_origClipSearchProc = NULL;
+static WNDPROC g_origClipListProc = NULL;
+static WNDPROC g_origEmojiSearchProc = NULL;
+static WNDPROC g_origEmojiListProc = NULL;
 
 static HFONT g_fontBar = NULL;
 static HFONT g_fontIcon = NULL;
@@ -123,6 +161,11 @@ static BackBuf g_bbExp = {0};
 static BackBuf g_bbTerm = {0};
 static BackBuf g_bbPm = {0};
 static BackBuf g_bbQuick = {0};
+static BackBuf g_bbBat = {0};
+static BackBuf g_bbClip = {0};
+static BackBuf g_bbEmoji = {0};
+static BackBuf g_bbToast = {0};
+static BackBuf g_bbCal = {0};
 
 static HDC BackBufEnsure(BackBuf* bb, HDC hdcRef, int w, int h) {
     if (w <= 0 || h <= 0) return NULL;
@@ -168,6 +211,11 @@ static volatile LONG g_running = 1;
 static HANDLE g_evCtrlToggle = NULL;
 static HANDLE g_evExposeToggle = NULL;
 static HANDLE g_evTermToggle = NULL;
+static HANDLE g_evBatToggle = NULL;
+static HANDLE g_evClipToggle = NULL;
+static HANDLE g_evEmojiToggle = NULL;
+static HANDLE g_evPinClip = NULL;
+static HANDLE g_evOcrClip = NULL;
 static HANDLE g_evStop = NULL;
 static HANDLE g_evCtrlPage[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 static const wchar_t* g_evCtrlPageNames[7] = {
@@ -265,7 +313,7 @@ static int g_focusLocked = 0;
 static int g_appBarReg = 0;
 static int g_barHeight = 24;
 
-static RECT g_rcMenu, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat;
+static RECT g_rcMenu, g_rcApps, g_rcFocus, g_rcCtrl, g_rcTopCpu, g_rcTopMem, g_rcTopBat, g_rcTopClock;
 static RECT g_rcStrip, g_rcMediaPrev, g_rcMediaPlay, g_rcMediaNext, g_rcTopVol, g_rcTopNet;
 static char g_hoverId[48] = "";
 enum {
@@ -2561,6 +2609,7 @@ static const char* BarHitTest(int x, int y) {
     if (PtInRect(&g_rcTopCpu, pt)) return "cpu";
     if (PtInRect(&g_rcTopMem, pt)) return "mem";
     if (PtInRect(&g_rcTopBat, pt)) return "bat";
+    if (PtInRect(&g_rcTopClock, pt)) return "clock";
     if (PtInRect(&g_rcFocus, pt)) return "focus";
     if (PtInRect(&g_rcCtrl, pt)) return "ctrl";
     if (PtInRect(&g_rcMediaPrev, pt)) return "mprev";
@@ -2830,11 +2879,19 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
         SIZE sz; GetTextExtentPoint32W(hdc, g_clockText, clkLen, &sz);
         g_clockTxtW = sz.cx;
     }
-    int clkW = g_clockTxtW + Px(2);
+    int clkW = g_clockTxtW + Px(10);
     if (rx - clkW > g_rcApps.right + Px(12)) {
         RECT clkR = { rx - clkW, 0, rx, h };
-        DrawTextCellFastSz(hdc, g_clockText, clkLen, g_clockTxtW, barCy, &clkR, COL_CYAN, DT_RIGHT);
+        g_rcTopClock = clkR;
+        if (strcmp(g_hoverId, "clock") == 0) {
+            RECT pill = { clkR.left, Px(3), clkR.right, h - Px(3) };
+            FillRect(hdc, &pill, g_brCard);
+        }
+        DrawTextCellFastSz(hdc, g_clockText, clkLen, g_clockTxtW, barCy, &clkR,
+                           strcmp(g_hoverId, "clock") == 0 ? COL_FG : COL_CYAN, DT_CENTER);
         rx = clkR.left - rGap;
+    } else {
+        SetRectEmpty(&g_rcTopClock);
     }
 
     // Unified Right-Side TopBar Strip: [ |<  >/||  >|  |  VOL %  |  o WARP ]
@@ -3092,14 +3149,34 @@ static void PaintTopBar(HWND hwnd, HDC hdcOut) {
 
 static void ToggleQuickFlyout(void);
 static void HideQuickFlyout(void);
+static void ToggleBatteryFlyout(void);
+static void HideBatteryFlyout(void);
+static void ToggleClipboardPicker(void);
+static void HideClipboardPicker(void);
+static void ClipboardCaptureCurrent(void);
+static void ToggleEmojiPicker(void);
+static void HideEmojiPicker(void);
+static void PinClipboardImage(void);
+static void OcrClipboardImage(void);
+static void ShowNativeToast(const wchar_t* title, const wchar_t* msg, COLORREF tone, int durationMs);
+static void ToggleCalendarPopup(void);
+static void HideCalendarPopup(void);
+static int IsProcessElevated(void);
+static void RestartAsAdmin(void);
+static void ForceForegroundWindow(HWND hwnd);
 
 static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             RegisterAppBar(hwnd);
+            AddClipboardFormatListener(hwnd);
             SetTimer(hwnd, TIMER_STATS, 1000, NULL);
             SetTimer(hwnd, TIMER_HOTBAR, 150, NULL);
             SetTimer(hwnd, TIMER_START_WATCH, 120, NULL);
+            return 0;
+
+        case WM_CLIPBOARDUPDATE:
+            ClipboardCaptureCurrent();
             return 0;
 
         case WM_TIMER:
@@ -3240,6 +3317,26 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_toolTermSwitcher) ToggleTermSwitcher();
             return 0;
 
+        case WM_APP_TOGGLE_BAT:
+            ToggleBatteryFlyout();
+            return 0;
+
+        case WM_APP_TOGGLE_CLIP:
+            ToggleClipboardPicker();
+            return 0;
+
+        case WM_APP_TOGGLE_EMOJI:
+            ToggleEmojiPicker();
+            return 0;
+
+        case WM_APP_PIN_CLIP:
+            PinClipboardImage();
+            return 0;
+
+        case WM_APP_OCR_CLIP:
+            OcrClipboardImage();
+            return 0;
+
         case WM_DISPLAYCHANGE:
             SetAppBarPos(hwnd);
             InvalidateTopBar();
@@ -3311,6 +3408,9 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ToggleQuickFlyout();
             } else if (strcmp(id, "net") == 0) {
                 ShellOpen(L"ms-settings:network-wifi", NULL, NULL);
+            } else if (strcmp(id, "bat") == 0) {
+                HideBatteryFlyout();
+                PostMessageW(hwnd, WM_APP_OPEN_CTRL_PAGE, 1, 0);
             }
             return 0;
         }
@@ -3327,7 +3427,9 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (strcmp(id, "mem") == 0) {
                 ToggleProcMon(1);
             } else if (strcmp(id, "bat") == 0) {
-                PostMessageW(hwnd, WM_APP_OPEN_CTRL_PAGE, 1, 0);
+                ToggleBatteryFlyout();
+            } else if (strcmp(id, "clock") == 0) {
+                ToggleCalendarPopup();
             } else if (strcmp(id, "mprev") == 0) {
                 SendMediaKey(VK_MEDIA_PREV_TRACK);
             } else if (strcmp(id, "mplay") == 0) {
@@ -3379,6 +3481,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
 
         case WM_DESTROY:
+            RemoveClipboardFormatListener(hwnd);
             KillTimer(hwnd, TIMER_STATS);
             KillTimer(hwnd, TIMER_HOTBAR);
             KillTimer(hwnd, TIMER_START_WATCH);
@@ -3417,11 +3520,11 @@ typedef struct {
 enum {
     ACT_NONE = 0,
     ACT_TRANSP, ACT_FOCUSLOCK, ACT_EXPOSE,
-    ACT_TERM_SWITCH, ACT_TABACRITTY,
+    ACT_TERM_SWITCH, ACT_TABACRITTY, ACT_TABACRITTY_ADMIN,
     ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
     ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS,
     ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
-    ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON,
+    ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON, ACT_RESTART_ADMIN,
     ACT_LOCK, ACT_SLEEP, ACT_RESTART, ACT_POWEROFF,
     ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT
 };
@@ -3449,17 +3552,19 @@ static const CtrlItem g_pageDisplay[] = {
     { L"4", L"Display Settings",     L"system",   -1, ACT_DISPLAY_SETTINGS }
 };
 static const CtrlItem g_pageApps[] = {
-    { L"1", L"All Apps",          L"expose",        -1, ACT_EXPOSE },
-    { L"2", L"Terminal Switcher", L"Win+Alt+Enter", -1, ACT_TERM_SWITCH },
-    { L"3", L"Tabacritty",        L"shell",         -1, ACT_TABACRITTY },
-    { L"4", L"Focus Lock",        L"25m",           -1, ACT_FOCUSLOCK }
+    { L"1", L"All Apps",            L"expose",        -1, ACT_EXPOSE },
+    { L"2", L"Terminal Switcher",   L"Win+Alt+Enter", -1, ACT_TERM_SWITCH },
+    { L"3", L"Tabacritty",          L"shell",         -1, ACT_TABACRITTY },
+    { L"4", L"Tabacritty (Admin)",  L"UAC",           -1, ACT_TABACRITTY_ADMIN },
+    { L"5", L"Focus Lock",          L"25m",           -1, ACT_FOCUSLOCK }
 };
 static const CtrlItem g_pageSystem[] = {
-    { L"1", L"Toggle Taskbar",  L"Win+B", -1, ACT_TASKBAR },
-    { L"2", L"Disable Vantage", L"Admin", -1, ACT_VANTAGE_OFF },
-    { L"3", L"Restore Vantage", L"Admin", -1, ACT_VANTAGE_ON },
-    { L"4", L"Restart",         L"now",   -1, ACT_RESTART },
-    { L"5", L"Power off",       L"now",   -1, ACT_POWEROFF }
+    { L"1", L"Toggle Taskbar",   L"Win+B", -1, ACT_TASKBAR },
+    { L"2", L"Disable Vantage",  L"Admin", -1, ACT_VANTAGE_OFF },
+    { L"3", L"Restore Vantage",  L"Admin", -1, ACT_VANTAGE_ON },
+    { L"4", L"Restart as Admin", L"UAC",   -1, ACT_RESTART_ADMIN },
+    { L"5", L"Restart",          L"now",   -1, ACT_RESTART },
+    { L"6", L"Power off",        L"now",   -1, ACT_POWEROFF }
 };
 static const CtrlItem g_pageTools[] = {
     { L"1", L"Terminal Switcher", L"", -1, ACT_TOOL_TERM },
@@ -3473,8 +3578,8 @@ static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
     { L"1", L"Power",   L"Power & Session",            g_pagePower,   5 },
     { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    7 },
     { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 4 },
-    { L"4", L"Apps",    L"Apps & Terminal",            g_pageApps,    4 },
-    { L"5", L"System",  L"System & Services",          g_pageSystem,  5 },
+    { L"4", L"Apps",    L"Apps & Terminal",            g_pageApps,    5 },
+    { L"5", L"System",  L"System & Services",          g_pageSystem,  6 },
     { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   5 }
 };
 
@@ -3624,7 +3729,9 @@ static void RunControlAction(int act) {
         }
         case ACT_EXPOSE:      ToggleExpose(); break;
         case ACT_TERM_SWITCH: ToggleTermSwitcher(); break;
-        case ACT_TABACRITTY:  LaunchTermProfile(L"ps"); break;
+        case ACT_TABACRITTY:       LaunchTermProfile(L"ps"); break;
+        case ACT_TABACRITTY_ADMIN: LaunchTermProfile(L"ps-admin"); break;
+        case ACT_RESTART_ADMIN:    RestartAsAdmin(); break;
         case ACT_PWR_SAVER:   SetPowerScheme(&GUID_SAVER); g_ctrlPowerScheme = 0; break;
         case ACT_PWR_BAL:     SetPowerScheme(&GUID_BALANCED); g_ctrlPowerScheme = 1; break;
         case ACT_PWR_HIGH:    SetPowerScheme(&GUID_HIGH_PERF); g_ctrlPowerScheme = 2; break;
@@ -3954,6 +4061,11 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 FillRoundBox(hdc, &modeRc, Px(6), COL_CARD, COL_ACCENT, Px(1));
                 DrawTextCell(hdc, g_fontSub, L"1-9 ITEM", &modeRc, COL_CYAN, DT_CENTER);
+            }
+            if (IsProcessElevated()) {
+                RECT admRc = { Px(224), Px(13), Px(268), headH - Px(11) };
+                FillRoundBox(hdc, &admRc, Px(6), COL_CARD, COL_AMBER, Px(1));
+                DrawTextCell(hdc, g_fontSub, L"ADMIN", &admRc, COL_AMBER, DT_CENTER);
             }
 
             // Right live status summary chips: Fan | Plan | AC/BAT %
@@ -4746,8 +4858,12 @@ static void ShowExpose(int autoFromStart) {
     InvalidateRect(g_hwndExpose, NULL, FALSE);
     InvalidateTopBar();
     if (!autoFromStart) {
-        SetForegroundWindow(g_hwndExpose);
-        SetFocus(g_hwndExpFilter);
+        ForceForegroundWindow(g_hwndExpose);
+        if (g_hwndExpFilter && IsWindowVisible(g_hwndExpFilter)) {
+            SetFocus(g_hwndExpFilter);
+        } else {
+            SetFocus(g_hwndExpose);
+        }
     }
 }
 
@@ -4856,6 +4972,10 @@ static LRESULT CALLBACK ExposeListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (wp == VK_ESCAPE) { HideExpose(); return 0; }
         if (wp == VK_RETURN) { FocusSelectedExpose(); return 0; }
         if (wp == VK_DELETE) { CloseSelectedExpose(); return 0; }
+    } else if (msg == WM_CHAR && wp >= 32 && wp != 127 && g_hwndExpFilter && IsWindowVisible(g_hwndExpFilter)) {
+        SetFocus(g_hwndExpFilter);
+        SendMessageW(g_hwndExpFilter, WM_CHAR, wp, lp);
+        return 0;
     } else if (msg == WM_MOUSEHWHEEL) {
         short delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (delta > 0) StepExposeSel(1);
@@ -5289,6 +5409,14 @@ static LRESULT CALLBACK ExposeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RIGHT && g_expMode == 1) { StepExposeWs(1); return 0; }
             if (wp == VK_LEFT  && g_expMode == 1) { StepExposeWs(-1); return 0; }
             if (wp == VK_DELETE) { CloseSelectedExpose(); return 0; }
+            break;
+
+        case WM_CHAR:
+            if (wp >= 32 && wp != 127 && g_hwndExpFilter && IsWindowVisible(g_hwndExpFilter)) {
+                SetFocus(g_hwndExpFilter);
+                SendMessageW(g_hwndExpFilter, WM_CHAR, wp, lp);
+                return 0;
+            }
             break;
 
         case WM_MOUSEHWHEEL: {
@@ -6396,15 +6524,1814 @@ static LRESULT CALLBACK QuickProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ---------------- Elevation & Focus Helpers ----------------
+static int g_isElevatedCached = -1;
+
+static int IsProcessElevated(void) {
+    if (g_isElevatedCached >= 0) return g_isElevatedCached;
+    g_isElevatedCached = 0;
+    HANDLE hTok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+        TOKEN_ELEVATION elev;
+        DWORD sz = sizeof(elev);
+        if (GetTokenInformation(hTok, TokenElevation, &elev, sz, &sz)) {
+            g_isElevatedCached = elev.TokenIsElevated ? 1 : 0;
+        }
+        CloseHandle(hTok);
+    }
+    return g_isElevatedCached;
+}
+
+static void ForceForegroundWindow(HWND hwnd) {
+    if (!hwnd) return;
+    HWND fg = GetForegroundWindow();
+    if (fg == hwnd) return;
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    if (fgTid && fgTid != curTid) {
+        AttachThreadInput(curTid, fgTid, TRUE);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        AttachThreadInput(curTid, fgTid, FALSE);
+    } else {
+        SetForegroundWindow(hwnd);
+    }
+}
+
+static void RestartAsAdmin(void) {
+    if (IsProcessElevated()) {
+        ShowNativeToast(L"T480s Control", L"Already running as Administrator.", COL_GREEN, 2000);
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    HINSTANCE res = ShellExecuteW(NULL, L"runas", exe, L"--restart-wait", NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)res > 32) {
+        PostMessageW(g_hwndBar, WM_APP_QUIT, 0, 0);
+    }
+}
+
+static void SendCtrlV(void) {
+    INPUT in[4];
+    ZeroMemory(in, sizeof(in));
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_CONTROL;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = 'V';
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = 'V';        in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_CONTROL; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, in, sizeof(INPUT));
+}
+
+static void SendWinPeriod(void) {
+    INPUT in[4];
+    ZeroMemory(in, sizeof(in));
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_LWIN;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_OEM_PERIOD;
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = VK_OEM_PERIOD; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_LWIN;       in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, in, sizeof(INPUT));
+}
+
+static int CopyTextToClipboard(const wchar_t* text) {
+    if (!text) return 0;
+    size_t len = wcslen(text);
+    size_t bytes = (len + 1) * sizeof(wchar_t);
+    for (int i = 0; i < 5; i++) {
+        if (OpenClipboard(g_hwndBar)) {
+            EmptyClipboard();
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hMem) {
+                void* p = GlobalLock(hMem);
+                if (p) {
+                    memcpy(p, text, bytes);
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                } else {
+                    GlobalFree(hMem);
+                }
+            }
+            CloseClipboard();
+            return 1;
+        }
+        Sleep(15);
+    }
+    return 0;
+}
+
+static int FuzzyScoreW(const wchar_t* hay, const wchar_t* needle) {
+    if (!needle || !needle[0]) return 1;
+    if (!hay || !hay[0]) return -1;
+    const wchar_t* found = wcsstr(hay, needle);
+    if (found) {
+        int idx = (int)(found - hay);
+        int bonus = (idx == 0) ? 200 : 100;
+        return bonus - (idx > 60 ? 60 : idx);
+    }
+    int ni = 0, score = 0, streak = 0;
+    for (int hi = 0; hay[hi] && needle[ni]; hi++) {
+        if (hay[hi] == needle[ni]) {
+            streak++;
+            score += 1 + streak * 2;
+            if (hi == 0 || hay[hi - 1] == L' ' || hay[hi - 1] == L'_' || hay[hi - 1] == L'-' || hay[hi - 1] == L'/')
+                score += 6;
+            ni++;
+        } else {
+            streak = 0;
+        }
+    }
+    return needle[ni] ? -1 : score;
+}
+
+static void ToLowerCopyW(const wchar_t* src, wchar_t* dst, int cap) {
+    int i = 0;
+    for (; src && src[i] && i < cap - 1; i++) {
+        dst[i] = towlower(src[i]);
+    }
+    dst[i] = L'\0';
+}
+
+// ---------------- Native Tokyo Night Toast ----------------
+static wchar_t g_toastTitle[96] = L"";
+static wchar_t g_toastMsg[256] = L"";
+static COLORREF g_toastTone = COL_ACCENT;
+static int g_toastVisible = 0;
+
+static void HideNativeToast(void) {
+    if (!g_hwndToast) return;
+    KillTimer(g_hwndToast, TIMER_TOAST);
+    g_toastVisible = 0;
+    ShowWindow(g_hwndToast, SW_HIDE);
+    BackBufFree(&g_bbToast);
+    BackBufFree(&g_bbCal);
+}
+
+static void ShowNativeToast(const wchar_t* title, const wchar_t* msg, COLORREF tone, int durationMs) {
+    if (!g_hwndToast) return;
+    lstrcpynW(g_toastTitle, title ? title : L"", 96);
+    lstrcpynW(g_toastMsg, msg ? msg : L"", 256);
+    g_toastTone = tone;
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int w = Px(320), h = Px(70);
+    SetWindowPos(g_hwndToast, HWND_TOPMOST, wa.right - w - Px(16), wa.bottom - h - Px(16), w, h, SWP_NOACTIVATE);
+    g_toastVisible = 1;
+    ShowWindow(g_hwndToast, SW_SHOWNOACTIVATE);
+    InvalidateRect(g_hwndToast, NULL, FALSE);
+    KillTimer(g_hwndToast, TIMER_TOAST);
+    SetTimer(g_hwndToast, TIMER_TOAST, durationMs > 400 ? durationMs : 1200, NULL);
+}
+
+static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_TIMER:
+            if (wp == TIMER_TOAST) HideNativeToast();
+            return 0;
+        case WM_LBUTTONDOWN:
+            HideNativeToast();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            HDC hdc = BackBufEnsure(&g_bbToast, hdcOut, w, h);
+            if (hdc) {
+                FillRect(hdc, &rc, g_brBg);
+                SetBkMode(hdc, TRANSPARENT);
+                HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+                SetDCBrushColor(hdc, g_toastTone);
+                RECT bar = { 0, 0, Px(4), h };
+                FillRect(hdc, &bar, dcBr);
+                HPEN pen = CreatePen(PS_SOLID, 1, g_toastTone);
+                HPEN oldP = (HPEN)SelectObject(hdc, pen);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldP);
+                DeleteObject(pen);
+                RECT tr = { Px(14), Px(10), w - Px(12), Px(30) };
+                DrawTextCell(hdc, g_fontRowBold, g_toastTitle, &tr, g_toastTone, DT_LEFT | DT_END_ELLIPSIS);
+                RECT mr = { Px(14), Px(32), w - Px(12), h - Px(10) };
+                DrawTextCell(hdc, g_fontSub, g_toastMsg, &mr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+                BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Native Battery / Wattage / T480s Fan / DND Flyout ----------------
+typedef struct {
+    int present;
+    int percent;
+    int acOnline;
+    int charging;
+    int discharging;
+    LONG chargeRateMw;
+    LONG dischargeRateMw;
+    ULONG remainingMwh;
+    ULONG fullMwh;
+    ULONG designMwh;
+    ULONG voltageMv;
+    double healthPct;
+    int hasHealth;
+    int etaMinutes;
+    int hasEta;
+    // TPFanCtrl2
+    int tpIniFound;
+    int tpRunning;
+    int tpActiveCode;
+    int tpManLevel;
+    int tpManExit;
+    char tvicState[24];
+    int tvicActive;
+    // Power plan & DND
+    int powerScheme; // 0=Saver, 1=Balanced, 2=High Perf, -1=Other
+    wchar_t powerName[48];
+    int dnd;
+} BatTelemetry;
+
+static BatTelemetry g_batData;
+static int g_batVisible = 0;
+static int g_batHover = 0;
+static RECT g_bRcClose, g_bRcOpenTp, g_bRcSaver, g_bRcBal, g_bRcPerf, g_bRcDnd;
+static RECT g_bRcFanMode[5]; // BIOS, Smart, Quiet, Cool, Max
+static RECT g_bRcFanLvl[8];  // 0..7
+
+enum {
+    BHOV_NONE = 0, BHOV_CLOSE, BHOV_TPFAN, BHOV_SAVER, BHOV_BAL, BHOV_PERF, BHOV_DND,
+    BHOV_FM0, BHOV_FM1, BHOV_FM2, BHOV_FM3, BHOV_FM4,
+    BHOV_FL0, BHOV_FL1, BHOV_FL2, BHOV_FL3, BHOV_FL4, BHOV_FL5, BHOV_FL6, BHOV_FL7
+};
+
+static int GetDndStateNative(void) {
+    DWORD val = 1, sz = sizeof(val);
+    LONG r = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
+        L"NOC_GLOBAL_SETTING_TOASTS_ENABLED",
+        RRF_RT_REG_DWORD, NULL, &val, &sz);
+    if (r == ERROR_SUCCESS && val == 0) return 1;
+    return 0;
+}
+
+static void SetDndStateNative(int enabled) {
+    DWORD val = enabled ? 0 : 1;
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
+        L"NOC_GLOBAL_SETTING_TOASTS_ENABLED",
+        REG_DWORD, &val, sizeof(val));
+}
+
+static int IsProcessRunningByName(const wchar_t* exeName) {
+    int found = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
+                found = 1;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static void QueryTVicPortService(char* stateOut, int cap, int* activeOut) {
+    lstrcpynA(stateOut, "NOT_FOUND", cap);
+    *activeOut = 0;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, L"TVicPort64", SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss;
+        if (QueryServiceStatus(svc, &ss)) {
+            switch (ss.dwCurrentState) {
+                case SERVICE_RUNNING: lstrcpynA(stateOut, "RUNNING", cap); *activeOut = 1; break;
+                case SERVICE_STOPPED: lstrcpynA(stateOut, "STOPPED", cap); break;
+                case SERVICE_START_PENDING: lstrcpynA(stateOut, "STARTING", cap); break;
+                case SERVICE_STOP_PENDING: lstrcpynA(stateOut, "STOPPING", cap); break;
+                default: lstrcpynA(stateOut, "UNKNOWN", cap); break;
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+static void CollectBatteryTelemetry(BatTelemetry* out) {
+    ZeroMemory(out, sizeof(*out));
+    out->percent = -1;
+    out->tpActiveCode = -1;
+    out->tpManLevel = -1;
+    out->tpManExit = -1;
+    out->powerScheme = -1;
+    lstrcpyW(out->powerName, L"Unknown");
+    lstrcpyA(out->tvicState, "NOT_FOUND");
+
+    SYSTEM_POWER_STATUS sps;
+    if (GetSystemPowerStatus(&sps)) {
+        out->acOnline = (sps.ACLineStatus == 1);
+        out->charging = ((sps.BatteryFlag & 8) != 0);
+        out->present = ((sps.BatteryFlag & 128) == 0);
+        if (sps.BatteryLifePercent <= 100) out->percent = (int)sps.BatteryLifePercent;
+        if (sps.BatteryLifeTime != (DWORD)-1 && sps.BatteryLifeTime > 0 && sps.BatteryLifeTime < 86400 * 3) {
+            out->etaMinutes = (int)(sps.BatteryLifeTime / 60);
+            out->hasEta = 1;
+        }
+    }
+
+    // Native IOCTL battery query (0 WMI, 0 PowerShell, <0.5 ms!)
+    HDEVINFO hdev = SetupDiGetClassDevsW(&K_GUID_DEVCLASS_BATTERY, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hdev != INVALID_HANDLE_VALUE) {
+        SP_DEVICE_INTERFACE_DATA did;
+        did.cbSize = sizeof(did);
+        for (DWORD idx = 0; idx < 4 && SetupDiEnumDeviceInterfaces(hdev, NULL, &K_GUID_DEVCLASS_BATTERY, idx, &did); idx++) {
+            DWORD needed = 0;
+            SetupDiGetDeviceInterfaceDetailW(hdev, &did, NULL, 0, &needed, NULL);
+            if (needed == 0 || needed > 4096) continue;
+            BYTE detailBuf[4096];
+            SP_DEVICE_INTERFACE_DETAIL_DATA_W* detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)detailBuf;
+            detail->cbSize = sizeof(*detail);
+            if (!SetupDiGetDeviceInterfaceDetailW(hdev, &did, detail, needed, NULL, NULL)) continue;
+            HANDLE hb = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hb == INVALID_HANDLE_VALUE) continue;
+            ULONG wait = 0, tag = 0, ret = 0;
+            if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof(wait), &tag, sizeof(tag), &ret, NULL) && tag != 0) {
+                BATTERY_QUERY_INFORMATION bqi;
+                ZeroMemory(&bqi, sizeof(bqi));
+                bqi.BatteryTag = tag;
+                bqi.InformationLevel = BatteryInformation;
+                BATTERY_INFORMATION bi;
+                ZeroMemory(&bi, sizeof(bi));
+                if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_INFORMATION, &bqi, sizeof(bqi), &bi, sizeof(bi), &ret, NULL)) {
+                    if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity < 500000) out->fullMwh += bi.FullChargedCapacity;
+                    if (bi.DesignedCapacity > 0 && bi.DesignedCapacity < 500000) out->designMwh += bi.DesignedCapacity;
+                }
+                BATTERY_WAIT_STATUS bws;
+                ZeroMemory(&bws, sizeof(bws));
+                bws.BatteryTag = tag;
+                BATTERY_STATUS bs;
+                ZeroMemory(&bs, sizeof(bs));
+                if (DeviceIoControl(hb, IOCTL_BATTERY_QUERY_STATUS, &bws, sizeof(bws), &bs, sizeof(bs), &ret, NULL)) {
+                    out->present = 1;
+                    if (bs.PowerState & BATTERY_POWER_ON_LINE) out->acOnline = 1;
+                    if (bs.PowerState & BATTERY_CHARGING) out->charging = 1;
+                    if (bs.PowerState & BATTERY_DISCHARGING) out->discharging = 1;
+                    if (bs.Capacity != BATTERY_UNKNOWN_CAPACITY && bs.Capacity < 500000)
+                        out->remainingMwh += bs.Capacity;
+                    if (bs.Voltage != BATTERY_UNKNOWN_VOLTAGE && bs.Voltage > out->voltageMv)
+                        out->voltageMv = bs.Voltage;
+                    if (bs.Rate != BATTERY_UNKNOWN_RATE) {
+                        if (bs.Rate > 0) out->chargeRateMw += bs.Rate;
+                        else if (bs.Rate < 0) out->dischargeRateMw += -bs.Rate;
+                    }
+                }
+            }
+            CloseHandle(hb);
+        }
+        SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    if (out->percent < 0 && out->fullMwh > 0 && out->remainingMwh > 0) {
+        out->percent = (int)((out->remainingMwh * 100ULL + out->fullMwh / 2) / out->fullMwh);
+        if (out->percent > 100) out->percent = 100;
+    }
+    if (out->fullMwh > 0 && out->designMwh > 0) {
+        out->healthPct = ((double)out->fullMwh / (double)out->designMwh) * 100.0;
+        out->hasHealth = 1;
+    }
+    if (out->discharging && out->dischargeRateMw > 0 && out->remainingMwh > 0) {
+        out->etaMinutes = (int)(((double)out->remainingMwh / (double)out->dischargeRateMw) * 60.0 + 0.5);
+        out->hasEta = 1;
+    } else if (out->charging && out->chargeRateMw > 0 && out->fullMwh > out->remainingMwh) {
+        out->etaMinutes = (int)(((double)(out->fullMwh - out->remainingMwh) / (double)out->chargeRateMw) * 60.0 + 0.5);
+        out->hasEta = 1;
+    }
+
+    // TPFanControl.ini
+    wchar_t exe[MAX_PATH];
+    if (FindTPFanControl(exe, MAX_PATH)) {
+        wchar_t ini[MAX_PATH];
+        lstrcpynW(ini, exe, MAX_PATH);
+        wchar_t* sl = wcsrchr(ini, L'\\');
+        if (sl) lstrcpynW(sl + 1, L"TPFanControl.ini", MAX_PATH - (int)(sl + 1 - ini));
+        HANDLE hf = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            out->tpIniFound = 1;
+            DWORD sz = GetFileSize(hf, NULL);
+            if (sz > 0 && sz < 131072) {
+                char stackBuf[8192];
+                char* buf = (sz < sizeof(stackBuf)) ? stackBuf : (char*)malloc(sz + 1);
+                if (buf) {
+                    DWORD rd = 0;
+                    ReadFile(hf, buf, sz, &rd, NULL);
+                    buf[rd] = '\0';
+                    char* line = buf;
+                    while (*line) {
+                        while (*line == ' ' || *line == '\t') line++;
+                        if (strncmp(line, "Active=", 7) == 0) out->tpActiveCode = atoi(line + 7);
+                        else if (strncmp(line, "ManFanSpeed=", 12) == 0) out->tpManLevel = atoi(line + 12);
+                        else if (strncmp(line, "ManModeExit=", 12) == 0) out->tpManExit = atoi(line + 12);
+                        char* nl = strchr(line, '\n');
+                        if (!nl) break;
+                        line = nl + 1;
+                    }
+                    if (buf != stackBuf) free(buf);
+                }
+            }
+            CloseHandle(hf);
+        }
+    }
+    out->tpRunning = IsProcessRunningByName(L"TPFanControl.exe");
+    QueryTVicPortService(out->tvicState, sizeof(out->tvicState), &out->tvicActive);
+
+    // Active Power Plan
+    GUID* pAct = NULL;
+    if (PowerGetActiveScheme(NULL, &pAct) == ERROR_SUCCESS && pAct) {
+        if (IsEqualGUID(pAct, &GUID_SAVER)) { out->powerScheme = 0; lstrcpyW(out->powerName, L"Power Saver"); }
+        else if (IsEqualGUID(pAct, &GUID_BALANCED)) { out->powerScheme = 1; lstrcpyW(out->powerName, L"Balanced"); }
+        else if (IsEqualGUID(pAct, &GUID_HIGH_PERF)) { out->powerScheme = 2; lstrcpyW(out->powerName, L"High Performance"); }
+        else { out->powerScheme = -1; lstrcpyW(out->powerName, L"Custom"); }
+        LocalFree(pAct);
+    }
+
+    out->dnd = GetDndStateNative();
+}
+
+static void PrintBatteryJsonToStdout(void) {
+    BatTelemetry t;
+    CollectBatteryTelemetry(&t);
+    const wchar_t* state = L"AC";
+    if (!t.present) state = L"No Battery";
+    else if (t.charging) state = L"Charging";
+    else if (t.discharging) state = L"Discharging";
+    else if (t.acOnline && t.percent >= 99) state = L"Full";
+    double watts = (t.chargeRateMw > 0) ? (t.chargeRateMw / 1000.0) : (t.dischargeRateMw > 0 ? -(t.dischargeRateMw / 1000.0) : 0.0);
+    const char* tpMode = "Unknown";
+    if (t.tpActiveCode == 0) tpMode = "Read-Only";
+    else if (t.tpActiveCode == 1) tpMode = "Active";
+    else if (t.tpActiveCode == 2) tpMode = "Smart";
+    else if (t.tpActiveCode == 3) tpMode = "Manual";
+    char json[1024];
+    int n = snprintf(json, sizeof(json),
+        "{\"battery\":{\"present\":%s,\"percent\":%d,\"state\":\"%ls\",\"ac_online\":%s,\"charging\":%s,\"discharging\":%s,"
+        "\"watts\":%.1f,\"voltage_v\":%.2f,\"remaining_mwh\":%lu,\"full_capacity_mwh\":%lu,\"design_capacity_mwh\":%lu,"
+        "\"health_pct\":%.1f,\"eta_minutes\":%d},"
+        "\"tpfan\":{\"ini_found\":%s,\"mode_code\":%d,\"mode\":\"%s\",\"manual_level\":%d,\"man_mode_exit\":%d,"
+        "\"running\":%s,\"tvicport64\":\"%s\",\"tvic_active\":%s},"
+        "\"power_plan\":{\"name\":\"%ls\"},\"dnd\":%s}\n",
+        t.present ? "true" : "false", t.percent, state,
+        t.acOnline ? "true" : "false", t.charging ? "true" : "false", t.discharging ? "true" : "false",
+        watts, t.voltageMv / 1000.0, t.remainingMwh, t.fullMwh, t.designMwh,
+        t.hasHealth ? t.healthPct : 0.0, t.hasEta ? t.etaMinutes : -1,
+        t.tpIniFound ? "true" : "false", t.tpActiveCode, tpMode, t.tpManLevel, t.tpManExit,
+        t.tpRunning ? "true" : "false", t.tvicState, t.tvicActive ? "true" : "false",
+        t.powerName, t.dnd ? "true" : "false");
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut && hOut != INVALID_HANDLE_VALUE && n > 0) {
+        DWORD wr = 0;
+        WriteFile(hOut, json, (DWORD)n, &wr, NULL);
+    }
+}
+
+static void PositionBatteryFlyout(void) {
+    int w = Px(356);
+    int h = Px(468);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(12);
+    if (g_rcTopBat.right > g_rcTopBat.left) {
+        x = g_rcTopBat.right - w;
+        if (x < wa.left + Px(8)) x = wa.left + Px(8);
+        if (x + w > wa.right - Px(8)) x = wa.right - w - Px(8);
+    }
+    int y = wa.top + Px(6);
+    SetWindowPos(g_hwndBat, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+static void ShowBatteryFlyout(void) {
+    if (g_batVisible) { HideBatteryFlyout(); return; }
+    CollectBatteryTelemetry(&g_batData);
+    g_batHover = BHOV_NONE;
+    g_batVisible = 1;
+    PositionBatteryFlyout();
+    ShowWindow(g_hwndBat, SW_SHOW);
+    ForceForegroundWindow(g_hwndBat);
+    SetFocus(g_hwndBat);
+    SetTimer(g_hwndBat, TIMER_BAT_FLYOUT, 3000, NULL);
+    InvalidateRect(g_hwndBat, NULL, FALSE);
+}
+
+static void HideBatteryFlyout(void) {
+    if (!g_batVisible) return;
+    KillTimer(g_hwndBat, TIMER_BAT_FLYOUT);
+    g_batVisible = 0;
+    g_batHover = BHOV_NONE;
+    ShowWindow(g_hwndBat, SW_HIDE);
+    BackBufFree(&g_bbBat);
+    TrimWorkingSet();
+}
+
+static void ToggleBatteryFlyout(void) {
+    if (g_batVisible) HideBatteryFlyout();
+    else ShowBatteryFlyout();
+}
+
+static int BatHitTest(int x, int y) {
+    POINT pt = { x, y };
+    if (PtInRect(&g_bRcClose, pt)) return BHOV_CLOSE;
+    if (PtInRect(&g_bRcOpenTp, pt)) return BHOV_TPFAN;
+    if (PtInRect(&g_bRcSaver, pt)) return BHOV_SAVER;
+    if (PtInRect(&g_bRcBal, pt)) return BHOV_BAL;
+    if (PtInRect(&g_bRcPerf, pt)) return BHOV_PERF;
+    if (PtInRect(&g_bRcDnd, pt)) return BHOV_DND;
+    for (int i = 0; i < 5; i++) if (PtInRect(&g_bRcFanMode[i], pt)) return BHOV_FM0 + i;
+    for (int i = 0; i < 8; i++) if (PtInRect(&g_bRcFanLvl[i], pt)) return BHOV_FL0 + i;
+    return BHOV_NONE;
+}
+
+static void PaintBatteryFlyout(HWND hwnd, HDC hdcOut) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    HDC hdc = BackBufEnsure(&g_bbBat, hdcOut, w, h);
+    if (!hdc) return;
+
+    FillRect(hdc, &rc, g_brBg);
+    SetBkMode(hdc, TRANSPARENT);
+    {
+        HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+        HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, w, h);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldP);
+    }
+
+    const BatTelemetry* t = &g_batData;
+    int padX = Px(14);
+    int cardW = w - padX * 2;
+    int curY = Px(12);
+    HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+
+    // Header
+    RECT hdrR = { padX, curY, w - Px(42), curY + Px(20) };
+    DrawTextCell(hdc, g_fontRowBold, L"BATTERY & THINKPAD HEALTH", &hdrR, COL_ACCENT, DT_LEFT);
+    RECT clsR = { w - padX - Px(22), curY - Px(1), w - padX, curY + Px(21) };
+    g_bRcClose = clsR;
+    DrawTextCell(hdc, g_fontRowBold, L"\u00D7", &clsR, g_batHover == BHOV_CLOSE ? COL_CRIT : COL_MUTED2, DT_CENTER);
+    curY += Px(28);
+
+    // --- Card 1: Battery & Live Wattage ---
+    RECT c1 = { padX, curY, padX + cardW, curY + Px(126) };
+    FillRoundBox(hdc, &c1, Px(8), COL_CARD, COL_BORDER, Px(1));
+    {
+        wchar_t pctBuf[24];
+        int showPct = (t->present && t->percent >= 0) ? t->percent : 100;
+        if (t->present && t->percent >= 0) wsprintfW(pctBuf, L"%d%%", t->percent);
+        else lstrcpyW(pctBuf, L"AC");
+
+        COLORREF tone = COL_ACCENT;
+        if (t->charging) tone = COL_GREEN;
+        else if (t->present && t->percent <= 20) tone = COL_CRIT;
+        else if (t->present && t->percent <= 45 && t->discharging) tone = COL_AMBER;
+
+        const wchar_t* state = L"AC";
+        if (!t->present) state = L"No Battery";
+        else if (t->charging) state = L"Charging";
+        else if (t->discharging) state = L"Discharging";
+        else if (t->acOnline && t->percent >= 99) state = L"Full";
+
+        wchar_t etaBuf[48] = L"--";
+        if (t->hasEta && t->etaMinutes >= 0) {
+            int hrs = t->etaMinutes / 60, mins = t->etaMinutes % 60;
+            if (hrs > 0) wsprintfW(etaBuf, t->charging ? L"%dh %02dm to full" : L"%dh %02dm", hrs, mins);
+            else wsprintfW(etaBuf, t->charging ? L"%dm to full" : L"%dm", mins);
+        } else if (t->acOnline && !t->charging) {
+            lstrcpyW(etaBuf, L"On AC");
+        }
+
+        wchar_t wattBuf[32];
+        if (t->chargeRateMw > 0) swprintf(wattBuf, 32, L"+%.1f W", t->chargeRateMw / 1000.0);
+        else if (t->dischargeRateMw > 0) swprintf(wattBuf, 32, L"-%.1f W", t->dischargeRateMw / 1000.0);
+        else lstrcpyW(wattBuf, L"0.0 W");
+
+        RECT rPct = { c1.left + Px(14), c1.top + Px(10), c1.left + Px(104), c1.top + Px(48) };
+        DrawTextCell(hdc, g_fontHead, pctBuf, &rPct, COL_FG, DT_LEFT);
+        RECT rSt = { c1.left + Px(92), c1.top + Px(12), c1.left + Px(204), c1.top + Px(30) };
+        DrawTextCell(hdc, g_fontRowBold, state, &rSt, tone, DT_LEFT);
+        RECT rEta = { c1.left + Px(92), c1.top + Px(30), c1.left + Px(224), c1.top + Px(48) };
+        DrawTextCell(hdc, g_fontSub, etaBuf, &rEta, COL_MUTED2, DT_LEFT);
+        RECT rW = { c1.right - Px(110), c1.top + Px(12), c1.right - Px(14), c1.top + Px(44) };
+        DrawTextCell(hdc, g_fontHead, wattBuf, &rW, tone, DT_RIGHT);
+
+        // Progress bar
+        RECT barBg = { c1.left + Px(14), c1.top + Px(56), c1.right - Px(14), c1.top + Px(66) };
+        FillRect(hdc, &barBg, g_brBg);
+        int bw = (barBg.right - barBg.left) * (showPct < 0 ? 0 : (showPct > 100 ? 100 : showPct)) / 100;
+        if (bw > 0) {
+            RECT barFg = { barBg.left, barBg.top, barBg.left + bw, barBg.bottom };
+            SetDCBrushColor(hdc, tone);
+            FillRect(hdc, &barFg, dcBr);
+        }
+
+        wchar_t healthBuf[80];
+        COLORREF hCol = COL_MUTED2;
+        if (t->hasHealth) {
+            swprintf(healthBuf, 80, L"Health: %.1f%%", t->healthPct);
+            hCol = (t->healthPct >= 80.0) ? COL_GREEN : (t->healthPct >= 65.0 ? COL_AMBER : COL_CRIT);
+        } else if (t->fullMwh > 0) {
+            lstrcpyW(healthBuf, L"Health: N/A (design data unavailable)");
+        } else {
+            lstrcpyW(healthBuf, L"Health: Unavailable");
+        }
+        RECT rH = { c1.left + Px(14), c1.top + Px(75), c1.right - Px(14), c1.top + Px(95) };
+        DrawTextCell(hdc, g_fontRow, healthBuf, &rH, hCol, DT_LEFT);
+
+        wchar_t capBuf[128];
+        if (t->fullMwh > 0 && t->designMwh > 0 && t->voltageMv > 0)
+            swprintf(capBuf, 128, L"Full %.1f Wh  |  Design %.1f Wh  |  %.2f V", t->fullMwh / 1000.0, t->designMwh / 1000.0, t->voltageMv / 1000.0);
+        else if (t->fullMwh > 0 && t->voltageMv > 0)
+            swprintf(capBuf, 128, L"Full %.1f Wh  |  %.2f V", t->fullMwh / 1000.0, t->voltageMv / 1000.0);
+        else if (t->voltageMv > 0)
+            swprintf(capBuf, 128, L"Voltage: %.2f V", t->voltageMv / 1000.0);
+        else
+            lstrcpyW(capBuf, L"Capacity: --");
+        RECT rC = { c1.left + Px(14), c1.top + Px(97), c1.right - Px(14), c1.top + Px(117) };
+        DrawTextCell(hdc, g_fontSub, capBuf, &rC, COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+    }
+    curY = c1.bottom + Px(10);
+
+    // --- Card 2: ThinkPad T480s Fan / EC (Interactive) ---
+    RECT c2 = { padX, curY, padX + cardW, curY + Px(166) };
+    FillRoundBox(hdc, &c2, Px(8), COL_CARD, COL_BORDER, Px(1));
+    {
+        RECT rHdr = { c2.left + Px(14), c2.top + Px(8), c2.right - Px(100), c2.top + Px(26) };
+        DrawTextCell(hdc, g_fontSub, L"THINKPAD T480s FAN / EC", &rHdr, COL_ACCENT, DT_LEFT);
+        RECT rBdg = { c2.right - Px(100), c2.top + Px(8), c2.right - Px(14), c2.top + Px(26) };
+        DrawTextCell(hdc, g_fontSub, t->tpRunning ? L"RUNNING" : L"STOPPED", &rBdg, t->tpRunning ? COL_GREEN : COL_AMBER, DT_RIGHT);
+
+        wchar_t modeBuf[96];
+        if (t->tpIniFound) {
+            const wchar_t* mn = (t->tpActiveCode == 0) ? L"BIOS/RO" : (t->tpActiveCode == 1) ? L"Active" :
+                                (t->tpActiveCode == 2) ? L"Smart" : (t->tpActiveCode == 3) ? L"Manual" : L"Unknown";
+            if (t->tpManLevel >= 0 && t->tpManExit >= 0)
+                wsprintfW(modeBuf, L"Mode: %s  |  Lv: %d/7  |  TVic: %S", mn, t->tpManLevel, t->tvicState);
+            else
+                wsprintfW(modeBuf, L"Mode: %s  |  TVic: %S", mn, t->tvicState);
+        } else {
+            wsprintfW(modeBuf, L"TPFanControl.ini not found  |  TVic: %S", t->tvicState);
+        }
+        RECT rM = { c2.left + Px(14), c2.top + Px(27), c2.right - Px(14), c2.top + Px(45) };
+        DrawTextCell(hdc, g_fontSub, modeBuf, &rM, t->tvicActive ? COL_FG : COL_MUTED2, DT_LEFT | DT_END_ELLIPSIS);
+
+        // Mode pills: BIOS | Smart | Quiet | Cool | Max
+        const wchar_t* fmLabels[5] = { L"BIOS", L"Smart", L"Quiet", L"Cool", L"Max" };
+        int activeFm = -1;
+        if (t->tpActiveCode == 0) activeFm = 0;
+        else if (t->tpActiveCode == 2) {
+            if (t->tpManLevel == 1) activeFm = 2;
+            else if (t->tpManLevel == 4) activeFm = 3;
+            else activeFm = 1;
+        } else if (t->tpActiveCode == 3 && t->tpManLevel >= 7) activeFm = 4;
+
+        int fmGap = Px(5);
+        int fmW = (cardW - Px(28) - fmGap * 4) / 5;
+        int fmY = c2.top + Px(50), fmH = Px(24);
+        int fx = c2.left + Px(14);
+        for (int i = 0; i < 5; i++) {
+            int cw = (i == 4) ? (c2.right - Px(14) - fx) : fmW;
+            RECT br = { fx, fmY, fx + cw, fmY + fmH };
+            g_bRcFanMode[i] = br;
+            int act = (activeFm == i);
+            int hov = (g_batHover == BHOV_FM0 + i);
+            FillRoundBox(hdc, &br, Px(5), hov ? COL_HOVER : (act ? COL_SEL : COL_BG),
+                         (act || hov) ? COL_ACCENT : COL_BORDER, Px(1));
+            DrawTextCell(hdc, g_fontSub, fmLabels[i], &br, act ? COL_CYAN : COL_FG, DT_CENTER);
+            fx += cw + fmGap;
+        }
+
+        // Manual level label + 0..7 buttons
+        RECT rLvLbl = { c2.left + Px(14), c2.top + Px(82), c2.right - Px(14), c2.top + Px(98) };
+        DrawTextCell(hdc, g_fontSub, L"MANUAL LEVEL (0 = off, 7 = max)", &rLvLbl, COL_MUTED2, DT_LEFT);
+
+        int flGap = Px(4);
+        int flW = (cardW - Px(28) - flGap * 7) / 8;
+        int flY = c2.top + Px(100), flH = Px(24);
+        int lx = c2.left + Px(14);
+        for (int i = 0; i < 8; i++) {
+            int cw = (i == 7) ? (c2.right - Px(14) - lx) : flW;
+            RECT br = { lx, flY, lx + cw, flY + flH };
+            g_bRcFanLvl[i] = br;
+            int act = (t->tpActiveCode == 3 && t->tpManLevel == i);
+            int hov = (g_batHover == BHOV_FL0 + i);
+            FillRoundBox(hdc, &br, Px(4), hov ? COL_HOVER : (act ? COL_ACCENT : COL_BG),
+                         (act || hov) ? COL_ACCENT : COL_BORDER, Px(1));
+            wchar_t nb[4]; wsprintfW(nb, L"%d", i);
+            DrawTextCell(hdc, act ? g_fontRowBold : g_fontSub, nb, &br, act ? COL_BG : COL_FG, DT_CENTER);
+            lx += cw + flGap;
+        }
+
+        RECT btn = { c2.left + Px(14), c2.top + Px(132), c2.right - Px(14), c2.top + Px(156) };
+        g_bRcOpenTp = btn;
+        FillRoundBox(hdc, &btn, Px(5), g_batHover == BHOV_TPFAN ? COL_HOVER : COL_BG,
+                     g_batHover == BHOV_TPFAN ? COL_ACCENT : COL_BORDER, Px(1));
+        DrawTextCell(hdc, g_fontSub, L"Open TPFanCtrl2 (Admin)", &btn, g_batHover == BHOV_TPFAN ? COL_CYAN : COL_ACCENT, DT_CENTER);
+    }
+    curY = c2.bottom + Px(10);
+
+    // --- Card 3: Power Plan ---
+    RECT c3 = { padX, curY, padX + cardW, curY + Px(62) };
+    FillRoundBox(hdc, &c3, Px(8), COL_CARD, COL_BORDER, Px(1));
+    {
+        RECT rHdr = { c3.left + Px(14), c3.top + Px(6), c3.left + Px(120), c3.top + Px(24) };
+        DrawTextCell(hdc, g_fontSub, L"POWER PLAN", &rHdr, COL_ACCENT, DT_LEFT);
+        wchar_t actBuf[64];
+        wsprintfW(actBuf, L"Active: %s", t->powerName);
+        RECT rAct = { c3.left + Px(120), c3.top + Px(6), c3.right - Px(14), c3.top + Px(24) };
+        DrawTextCell(hdc, g_fontSub, actBuf, &rAct, COL_MUTED2, DT_RIGHT | DT_END_ELLIPSIS);
+
+        int gap = Px(8);
+        int bw = (cardW - Px(28) - gap * 2) / 3;
+        RECT b0 = { c3.left + Px(14), c3.top + Px(28), c3.left + Px(14) + bw, c3.top + Px(54) };
+        RECT b1 = { b0.right + gap, c3.top + Px(28), b0.right + gap + bw, c3.top + Px(54) };
+        RECT b2 = { b1.right + gap, c3.top + Px(28), c3.right - Px(14), c3.top + Px(54) };
+        g_bRcSaver = b0; g_bRcBal = b1; g_bRcPerf = b2;
+        RECT* btns[3] = { &b0, &b1, &b2 };
+        int hids[3] = { BHOV_SAVER, BHOV_BAL, BHOV_PERF };
+        const wchar_t* lbls[3] = { L"Saver", L"Balanced", L"High Perf" };
+        for (int i = 0; i < 3; i++) {
+            int act = (t->powerScheme == i);
+            int hov = (g_batHover == hids[i]);
+            FillRoundBox(hdc, btns[i], Px(5), hov ? COL_HOVER : (act ? COL_SEL : COL_BG),
+                         (act || hov) ? COL_ACCENT : COL_BORDER, Px(1));
+            DrawTextCell(hdc, g_fontSub, lbls[i], btns[i], act ? COL_CYAN : COL_FG, DT_CENTER);
+        }
+    }
+    curY = c3.bottom + Px(10);
+
+    // --- Card 4: Do Not Disturb Toggle ---
+    RECT c4 = { padX, curY, padX + cardW, curY + Px(40) };
+    FillRoundBox(hdc, &c4, Px(8), COL_CARD, COL_BORDER, Px(1));
+    {
+        RECT rLbl = { c4.left + Px(14), c4.top, c4.right - Px(104), c4.bottom };
+        DrawTextCell(hdc, g_fontRowBold, L"Do Not Disturb (Toasts)", &rLbl, COL_FG, DT_LEFT);
+        RECT btn = { c4.right - Px(94), c4.top + Px(8), c4.right - Px(14), c4.bottom - Px(8) };
+        g_bRcDnd = btn;
+        int hov = (g_batHover == BHOV_DND);
+        FillRoundBox(hdc, &btn, Px(5), t->dnd ? COL_ACCENT : (hov ? COL_HOVER : COL_BG),
+                     (t->dnd || hov) ? COL_ACCENT : COL_BORDER, Px(1));
+        DrawTextCell(hdc, g_fontRowBold, t->dnd ? L"ON" : L"OFF", &btn, t->dnd ? COL_BG : COL_FG, DT_CENTER);
+    }
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+}
+
+static LRESULT CALLBACK BatteryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_batVisible) HideBatteryFlyout();
+            return 0;
+        case WM_TIMER:
+            if (wp == TIMER_BAT_FLYOUT && g_batVisible) {
+                CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) HideBatteryFlyout();
+            return 0;
+        case WM_MOUSEMOVE: {
+            int hov = BatHitTest((short)LOWORD(lp), (short)HIWORD(lp));
+            if (hov != g_batHover) {
+                g_batHover = hov;
+                InvalidateRect(hwnd, NULL, FALSE);
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetCursor(LoadCursorW(NULL, hov ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_batHover != BHOV_NONE) { g_batHover = BHOV_NONE; InvalidateRect(hwnd, NULL, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            int hov = BatHitTest((short)LOWORD(lp), (short)HIWORD(lp));
+            if (hov == BHOV_CLOSE) HideBatteryFlyout();
+            else if (hov == BHOV_TPFAN) {
+                wchar_t exe[MAX_PATH];
+                HideBatteryFlyout();
+                if (FindTPFanControl(exe, MAX_PATH)) ShellOpen(exe, L"runas", NULL);
+                else ShowNativeToast(L"TPFanCtrl2", L"TPFanControl.exe not found.", COL_AMBER, 2200);
+            } else if (hov == BHOV_SAVER) { SetPowerScheme(&GUID_SAVER); CollectBatteryTelemetry(&g_batData); InvalidateRect(hwnd, NULL, FALSE); }
+            else if (hov == BHOV_BAL) { SetPowerScheme(&GUID_BALANCED); CollectBatteryTelemetry(&g_batData); InvalidateRect(hwnd, NULL, FALSE); }
+            else if (hov == BHOV_PERF) { SetPowerScheme(&GUID_HIGH_PERF); CollectBatteryTelemetry(&g_batData); InvalidateRect(hwnd, NULL, FALSE); }
+            else if (hov == BHOV_DND) {
+                SetDndStateNative(!GetDndStateNative());
+                CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (hov >= BHOV_FM0 && hov <= BHOV_FM4) {
+                if (hov == BHOV_FM0) SetFanMode("bios");
+                else if (hov == BHOV_FM1) SetFanMode("auto");
+                else if (hov == BHOV_FM2) SetFanMode("quiet");
+                else if (hov == BHOV_FM3) SetFanMode("cool");
+                else if (hov == BHOV_FM4) SetFanLevel(7);
+                CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (hov >= BHOV_FL0 && hov <= BHOV_FL7) {
+                SetFanLevel(hov - BHOV_FL0);
+                CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintBatteryFlyout(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Native Clipboard History Picker ----------------
+#define CLIP_MAX_ITEMS 50
+typedef struct {
+    wchar_t* text;
+    wchar_t preview[160];
+    wchar_t* lower;
+    wchar_t meta[24];
+} ClipEntry;
+
+static ClipEntry g_clipHist[CLIP_MAX_ITEMS];
+static int g_clipHistCount = 0;
+static int g_clipFiltIdx[CLIP_MAX_ITEMS];
+static int g_clipFiltCount = 0;
+static int g_clipVisible = 0;
+static HWND g_clipPrevHwnd = NULL;
+static int g_clipInternalCopy = 0;
+
+static void FreeClipEntry(ClipEntry* e) {
+    if (e->text) { free(e->text); e->text = NULL; }
+    if (e->lower) { free(e->lower); e->lower = NULL; }
+}
+
+static void ClipHistPush(const wchar_t* text) {
+    if (!text || !text[0]) return;
+    // Skip whitespace-only
+    int nonWs = 0;
+    for (const wchar_t* p = text; *p; p++) { if (*p != L' ' && *p != L'\t' && *p != L'\r' && *p != L'\n') { nonWs = 1; break; } }
+    if (!nonWs) return;
+    // Dedup: move existing match to front
+    for (int i = 0; i < g_clipHistCount; i++) {
+        if (g_clipHist[i].text && wcscmp(g_clipHist[i].text, text) == 0) {
+            if (i == 0) return;
+            ClipEntry tmp = g_clipHist[i];
+            memmove(&g_clipHist[1], &g_clipHist[0], i * sizeof(ClipEntry));
+            g_clipHist[0] = tmp;
+            return;
+        }
+    }
+    if (g_clipHistCount >= CLIP_MAX_ITEMS) {
+        FreeClipEntry(&g_clipHist[CLIP_MAX_ITEMS - 1]);
+        g_clipHistCount = CLIP_MAX_ITEMS - 1;
+    }
+    if (g_clipHistCount > 0) memmove(&g_clipHist[1], &g_clipHist[0], g_clipHistCount * sizeof(ClipEntry));
+    ClipEntry* e = &g_clipHist[0];
+    ZeroMemory(e, sizeof(*e));
+    size_t len = wcslen(text);
+    size_t capLen = len > 8192 ? 8192 : len;
+    e->text = (wchar_t*)malloc((capLen + 1) * sizeof(wchar_t));
+    if (!e->text) return;
+    memcpy(e->text, text, capLen * sizeof(wchar_t));
+    e->text[capLen] = L'\0';
+    e->lower = (wchar_t*)malloc((capLen + 1) * sizeof(wchar_t));
+    if (e->lower) ToLowerCopyW(e->text, e->lower, (int)capLen + 1);
+    int lines = 1, pi = 0, lastSp = 0;
+    for (size_t i = 0; i < capLen; i++) {
+        wchar_t ch = e->text[i];
+        if (ch == L'\n') { lines++; ch = L' '; if (pi < 156 && !lastSp) { e->preview[pi++] = L' '; e->preview[pi++] = 0x21B5; e->preview[pi++] = L' '; lastSp = 1; } continue; }
+        if (ch == L'\r') continue;
+        if (ch == L'\t' || ch == L' ') { if (!lastSp && pi > 0 && pi < 158) { e->preview[pi++] = L' '; lastSp = 1; } continue; }
+        lastSp = 0;
+        if (pi < 158) e->preview[pi++] = ch;
+    }
+    e->preview[pi] = L'\0';
+    if (lines > 1) wsprintfW(e->meta, L"%d ln", lines);
+    else wsprintfW(e->meta, L"%u ch", (unsigned)len);
+    g_clipHistCount++;
+}
+
+static void ClipboardCaptureCurrent(void) {
+    if (g_clipInternalCopy) return;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
+    if (!OpenClipboard(g_hwndBar)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* s = (const wchar_t*)GlobalLock(h);
+        if (s) {
+            ClipHistPush(s);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+}
+
+static void ClipApplyFilter(void) {
+    wchar_t qRaw[128] = L"", qLow[128] = L"";
+    if (g_hwndClipSearch) GetWindowTextW(g_hwndClipSearch, qRaw, 128);
+    ToLowerCopyW(qRaw, qLow, 128);
+    int scores[CLIP_MAX_ITEMS];
+    g_clipFiltCount = 0;
+    for (int i = 0; i < g_clipHistCount; i++) {
+        int sc = FuzzyScoreW(g_clipHist[i].lower, qLow);
+        if (sc >= 0) {
+            g_clipFiltIdx[g_clipFiltCount] = i;
+            scores[g_clipFiltCount] = sc;
+            g_clipFiltCount++;
+        }
+    }
+    if (qLow[0]) {
+        for (int i = 0; i < g_clipFiltCount - 1; i++) {
+            for (int j = i + 1; j < g_clipFiltCount; j++) {
+                if (scores[j] > scores[i]) {
+                    int ts = scores[i]; scores[i] = scores[j]; scores[j] = ts;
+                    int ti = g_clipFiltIdx[i]; g_clipFiltIdx[i] = g_clipFiltIdx[j]; g_clipFiltIdx[j] = ti;
+                }
+            }
+        }
+    }
+    if (g_hwndClipList) {
+        SendMessageW(g_hwndClipList, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g_hwndClipList, LB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < g_clipFiltCount; i++) SendMessageW(g_hwndClipList, LB_ADDSTRING, 0, (LPARAM)L"");
+        if (g_clipFiltCount > 0) SendMessageW(g_hwndClipList, LB_SETCURSEL, 0, 0);
+        SendMessageW(g_hwndClipList, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g_hwndClipList, NULL, TRUE);
+    }
+    if (g_hwndClip) InvalidateRect(g_hwndClip, NULL, FALSE);
+}
+
+static void HideClipboardPicker(void) {
+    if (!g_clipVisible) return;
+    g_clipVisible = 0;
+    ShowWindow(g_hwndClip, SW_HIDE);
+    BackBufFree(&g_bbClip);
+    TrimWorkingSet();
+}
+
+static void ClipCommitIndex(int filtPos) {
+    if (filtPos < 0 || filtPos >= g_clipFiltCount) return;
+    ClipEntry* e = &g_clipHist[g_clipFiltIdx[filtPos]];
+    if (!e->text) return;
+    g_clipInternalCopy = 1;
+    CopyTextToClipboard(e->text);
+    g_clipInternalCopy = 0;
+    HWND prev = g_clipPrevHwnd;
+    HideClipboardPicker();
+    if (prev && IsWindow(prev)) {
+        ForceForegroundWindow(prev);
+        Sleep(40);
+        SendCtrlV();
+    }
+}
+
+static void ShowClipboardPicker(void) {
+    if (g_clipVisible) { HideClipboardPicker(); return; }
+    ClipboardCaptureCurrent();
+    g_clipPrevHwnd = GetForegroundWindow();
+    int w = Px(620), h = Px(430);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.left + ((wa.right - wa.left) - w) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    SetWindowPos(g_hwndClip, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    SetWindowTextW(g_hwndClipSearch, L"");
+    ClipApplyFilter();
+    g_clipVisible = 1;
+    ShowWindow(g_hwndClip, SW_SHOW);
+    ForceForegroundWindow(g_hwndClip);
+    SetFocus(g_hwndClipSearch);
+}
+
+static void ToggleClipboardPicker(void) {
+    if (g_clipVisible) HideClipboardPicker();
+    else ShowClipboardPicker();
+}
+
+static LRESULT CALLBACK ClipSearchProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideClipboardPicker(); return 0; }
+        if (wp == VK_RETURN) {
+            int sel = (int)SendMessageW(g_hwndClipList, LB_GETCURSEL, 0, 0);
+            ClipCommitIndex(sel >= 0 ? sel : 0);
+            return 0;
+        }
+        if (wp == VK_DOWN || (wp == 'N' && (GetKeyState(VK_CONTROL) & 0x8000))) {
+            int cur = (int)SendMessageW(g_hwndClipList, LB_GETCURSEL, 0, 0);
+            if (cur + 1 < g_clipFiltCount) SendMessageW(g_hwndClipList, LB_SETCURSEL, cur + 1, 0);
+            return 0;
+        }
+        if (wp == VK_UP || (wp == 'P' && (GetKeyState(VK_CONTROL) & 0x8000))) {
+            int cur = (int)SendMessageW(g_hwndClipList, LB_GETCURSEL, 0, 0);
+            if (cur > 0) SendMessageW(g_hwndClipList, LB_SETCURSEL, cur - 1, 0);
+            return 0;
+        }
+        if (wp >= '1' && wp <= '9' && GetWindowTextLengthW(hwnd) == 0) {
+            int idx = (int)(wp - '1');
+            if (idx < g_clipFiltCount) { ClipCommitIndex(idx); return 0; }
+        }
+    }
+    return CallWindowProcW(g_origClipSearchProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK ClipListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_LBUTTONDBLCLK) {
+        int sel = (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+        ClipCommitIndex(sel);
+        return 0;
+    } else if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideClipboardPicker(); return 0; }
+        if (wp == VK_RETURN) { ClipCommitIndex((int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0)); return 0; }
+    } else if (msg == WM_CHAR && wp >= 32 && wp != 127) {
+        SetFocus(g_hwndClipSearch);
+        SendMessageW(g_hwndClipSearch, WM_CHAR, wp, lp);
+        return 0;
+    }
+    return CallWindowProcW(g_origClipListProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK ClipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE:
+            g_hwndClipSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                Px(34), Px(44), Px(562), Px(22), hwnd, (HMENU)(INT_PTR)ID_CLIP_SEARCH, g_hInst, NULL);
+            SendMessageW(g_hwndClipSearch, WM_SETFONT, (WPARAM)g_fontFilter, TRUE);
+            g_origClipSearchProc = (WNDPROC)SetWindowLongPtrW(g_hwndClipSearch, GWLP_WNDPROC, (LONG_PTR)ClipSearchProc);
+            g_hwndClipList = CreateWindowExW(0, L"LISTBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                Px(12), Px(82), Px(596), Px(312), hwnd, (HMENU)(INT_PTR)ID_CLIP_LIST, g_hInst, NULL);
+            SendMessageW(g_hwndClipList, LB_SETITEMHEIGHT, 0, Px(34));
+            g_origClipListProc = (WNDPROC)SetWindowLongPtrW(g_hwndClipList, GWLP_WNDPROC, (LONG_PTR)ClipListProc);
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_CLIP_SEARCH && HIWORD(wp) == EN_CHANGE) ClipApplyFilter();
+            else if (LOWORD(wp) == ID_CLIP_LIST && HIWORD(wp) == LBN_DBLCLK) ClipCommitIndex((int)SendMessageW(g_hwndClipList, LB_GETCURSEL, 0, 0));
+            return 0;
+        case WM_CTLCOLOREDIT:
+            SetTextColor((HDC)wp, COL_FG); SetBkColor((HDC)wp, COL_CARD); return (LRESULT)g_brCard;
+        case WM_CTLCOLORLISTBOX:
+            return (LRESULT)g_brBg;
+        case WM_DRAWITEM: {
+            LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+            if (dis->CtlID != ID_CLIP_LIST) break;
+            int idx = (int)dis->itemID;
+            if (idx < 0 || idx >= g_clipFiltCount) return TRUE;
+            ClipEntry* e = &g_clipHist[g_clipFiltIdx[idx]];
+            int sel = (dis->itemState & ODS_SELECTED) != 0;
+            HDC hdc = dis->hDC;
+            RECT r = dis->rcItem;
+            FillRect(hdc, &r, sel ? g_brSel : g_brBg);
+            SetBkMode(hdc, TRANSPARENT);
+            if (sel) {
+                RECT bar = { r.left, r.top + Px(3), r.left + Px(3), r.bottom - Px(3) };
+                SetDCBrushColor(hdc, COL_ACCENT);
+                FillRect(hdc, &bar, (HBRUSH)GetStockObject(DC_BRUSH));
+            }
+            if (idx < 9) {
+                RECT br = { r.left + Px(10), r.top + Px(7), r.left + Px(30), r.bottom - Px(7) };
+                FillRect(hdc, &br, g_brCard);
+                wchar_t num[4]; wsprintfW(num, L"%d", idx + 1);
+                DrawTextCell(hdc, g_fontSub, num, &br, sel ? COL_ACCENT : COL_MUTED2, DT_CENTER);
+            }
+            RECT tr = { r.left + Px(38), r.top, r.right - Px(68), r.bottom };
+            DrawTextCell(hdc, g_fontRow, e->preview, &tr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+            RECT mr = { r.right - Px(62), r.top, r.right - Px(8), r.bottom };
+            DrawTextCell(hdc, g_fontSub, e->meta, &mr, sel ? COL_GREEN : COL_MUTED2, DT_RIGHT);
+            return TRUE;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            HDC hdc = BackBufEnsure(&g_bbClip, hdcOut, w, h);
+            if (hdc) {
+                FillRect(hdc, &rc, g_brBg);
+                SetBkMode(hdc, TRANSPARENT);
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penAccent);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, oldBr); SelectObject(hdc, oldP);
+                RECT tr = { Px(14), Px(9), Px(110), Px(30) };
+                DrawTextCell(hdc, g_fontRowBold, L"CLIPBOARD", &tr, COL_ACCENT, DT_LEFT);
+                wchar_t cntBuf[64];
+                wsprintfW(cntBuf, L"%d / %d items", g_clipFiltCount, g_clipHistCount);
+                RECT cr = { Px(112), Px(10), w - Px(60), Px(30) };
+                DrawTextCell(hdc, g_fontSub, cntBuf, &cr, COL_MUTED2, DT_LEFT);
+                RECT escR = { w - Px(54), Px(10), w - Px(12), Px(30) };
+                DrawTextCell(hdc, g_fontSub, L"Esc", &escR, COL_MUTED2, DT_RIGHT);
+                RECT sw = { Px(12), Px(36), w - Px(12), Px(72) };
+                FillRoundBox(hdc, &sw, Px(4), COL_CARD, COL_BORDER, Px(1));
+                RECT pr = { Px(18), Px(36), Px(34), Px(72) };
+                DrawTextCell(hdc, g_fontRowBold, L">", &pr, COL_ACCENT, DT_CENTER);
+                RECT fr = { Px(14), h - Px(26), w - Px(14), h - Px(6) };
+                DrawTextCell(hdc, g_fontSub, L"Enter: Copy & Paste  |  1-9: Quick-pick  |  Up/Down: Navigate  |  Esc: Close", &fr, COL_MUTED2, DT_LEFT);
+                BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Native Emoji / Nerd-Font / Kaomoji Picker ----------------
+typedef struct {
+    const wchar_t* glyph;
+    const wchar_t* name;
+    const wchar_t* cat;
+    const wchar_t* kw;
+} GlyphItem;
+
+static const GlyphItem g_glyphs[] = {
+    // Emoji
+    { L"\U0001F600", L"grinning face",      L"emoji", L"smile happy grin" },
+    { L"\U0001F602", L"joy tears",          L"emoji", L"laugh lol cry funny" },
+    { L"\U0001F604", L"smile eyes",         L"emoji", L"happy grin" },
+    { L"\U0001F609", L"wink",               L"emoji", L"flirt blink" },
+    { L"\U0001F60E", L"sunglasses",         L"emoji", L"cool shades" },
+    { L"\U0001F60D", L"heart eyes",         L"emoji", L"love adore" },
+    { L"\U0001F914", L"thinking",           L"emoji", L"hmm wonder think" },
+    { L"\U0001F92F", L"mind blown",         L"emoji", L"explode shock wow" },
+    { L"\U0001F605", L"sweat smile",        L"emoji", L"nervous relief phew" },
+    { L"\U0001F62D", L"loudly crying",      L"emoji", L"sad sob tears" },
+    { L"\U0001F923", L"rofl",               L"emoji", L"laugh floor lol" },
+    { L"\U0001F973", L"partying face",      L"emoji", L"party celebrate" },
+    { L"\U0001F44D", L"thumbs up",          L"emoji", L"ok yes like good approve" },
+    { L"\U0001F44E", L"thumbs down",        L"emoji", L"no bad dislike" },
+    { L"\U0001F44F", L"clap",               L"emoji", L"applause bravo" },
+    { L"\U0001F64F", L"pray folded hands",  L"emoji", L"thanks please" },
+    { L"\U0001F44B", L"wave",               L"emoji", L"hi hello bye" },
+    { L"\U0001F44C", L"ok hand",            L"emoji", L"perfect nice" },
+    { L"\U0001F91D", L"handshake",          L"emoji", L"deal agree partner" },
+    { L"\U0001F4AA", L"muscle flex",        L"emoji", L"strong power" },
+    { L"\u2764\uFE0F", L"red heart",        L"emoji", L"love" },
+    { L"\U0001F499", L"blue heart",         L"emoji", L"love tokyo" },
+    { L"\U0001F49C", L"purple heart",       L"emoji", L"love" },
+    { L"\U0001F525", L"fire",               L"emoji", L"lit hot flame" },
+    { L"\u2728",     L"sparkles",           L"emoji", L"magic shine star clean" },
+    { L"\U0001F389", L"tada party popper",  L"emoji", L"congrats celebrate ship" },
+    { L"\U0001F4AF", L"hundred 100",        L"emoji", L"perfect score" },
+    { L"\u2B50",     L"star",               L"emoji", L"fav favorite rate" },
+    { L"\u2705",     L"check mark button",  L"emoji", L"done pass yes ok" },
+    { L"\u274C",     L"cross mark",         L"emoji", L"fail no error wrong" },
+    { L"\u26A0\uFE0F", L"warning",          L"emoji", L"caution alert" },
+    { L"\U0001F680", L"rocket",             L"emoji", L"launch ship fast deploy" },
+    { L"\U0001F41B", L"bug",                L"emoji", L"issue error debug" },
+    { L"\U0001F527", L"wrench",             L"emoji", L"fix tool config" },
+    { L"\U0001F528", L"hammer",             L"emoji", L"build make" },
+    { L"\U0001F4DD", L"memo",               L"emoji", L"note docs write" },
+    { L"\U0001F4CC", L"pushpin",            L"emoji", L"pin save" },
+    { L"\U0001F517", L"link",               L"emoji", L"url chain" },
+    { L"\U0001F512", L"lock",               L"emoji", L"secure private auth" },
+    { L"\U0001F511", L"key",                L"emoji", L"password secret token" },
+    { L"\u26A1",     L"zap lightning",      L"emoji", L"fast bolt power electric" },
+    { L"\U0001F4A1", L"light bulb",         L"emoji", L"idea tip hint" },
+    { L"\U0001F4E6", L"package",            L"emoji", L"box release dep" },
+    { L"\U0001F50D", L"magnifying glass",   L"emoji", L"search find zoom" },
+    { L"\U0001F4BB", L"laptop",             L"emoji", L"code computer dev" },
+    { L"\u2615",     L"coffee",             L"emoji", L"break drink java" },
+    { L"\U0001F3AF", L"target bullseye",    L"emoji", L"goal focus hit" },
+    { L"\u2192",     L"right arrow",        L"emoji", L"arrow next to" },
+    { L"\u2190",     L"left arrow",         L"emoji", L"arrow back prev" },
+    { L"\u2191",     L"up arrow",           L"emoji", L"arrow" },
+    { L"\u2193",     L"down arrow",         L"emoji", L"arrow" },
+    { L"\u2022",     L"bullet dot",         L"emoji", L"list point" },
+    { L"\u2014",     L"em dash",            L"emoji", L"dash punctuation" },
+    { L"\u2026",     L"ellipsis",           L"emoji", L"dots" },
+    // Nerd Font
+    { L"\xF120", L"nf terminal",          L"nerd", L"shell cli console" },
+    { L"\xF489", L"nf oct terminal",      L"nerd", L"shell prompt" },
+    { L"\xE725", L"nf git branch",        L"nerd", L"dev git branch" },
+    { L"\xE729", L"nf git commit",        L"nerd", L"dev git commit" },
+    { L"\xE727", L"nf git merge",         L"nerd", L"dev git merge" },
+    { L"\xF126", L"nf code fork",         L"nerd", L"git fork branch" },
+    { L"\xF09B", L"nf github",            L"nerd", L"git repo" },
+    { L"\xF07B", L"nf folder",            L"nerd", L"dir directory" },
+    { L"\xF07C", L"nf folder open",       L"nerd", L"dir directory" },
+    { L"\xF15B", L"nf file",              L"nerd", L"doc document" },
+    { L"\xF121", L"nf code",              L"nerd", L"dev brackets" },
+    { L"\xF013", L"nf cog gear",          L"nerd", L"settings config" },
+    { L"\xF002", L"nf search",            L"nerd", L"find lens" },
+    { L"\xF00C", L"nf check",             L"nerd", L"ok done pass" },
+    { L"\xF00D", L"nf close times",       L"nerd", L"x cancel remove" },
+    { L"\xF071", L"nf warning",           L"nerd", L"alert triangle" },
+    { L"\xF023", L"nf lock",              L"nerd", L"security private" },
+    { L"\xF084", L"nf key",               L"nerd", L"token auth" },
+    { L"\xF0EA", L"nf clipboard",         L"nerd", L"paste copy" },
+    { L"\xF017", L"nf clock",             L"nerd", L"time" },
+    { L"\xF17A", L"nf windows",           L"nerd", L"os win" },
+    { L"\xF17C", L"nf linux",             L"nerd", L"os tux" },
+    { L"\xF179", L"nf apple",             L"nerd", L"os mac" },
+    { L"\xF028", L"nf volume high",       L"nerd", L"audio sound" },
+    { L"\xF1EB", L"nf wifi",              L"nerd", L"network wireless" },
+    { L"\xF240", L"nf battery full",      L"nerd", L"power charge" },
+    { L"\xF0E7", L"nf bolt lightning",    L"nerd", L"power fast" },
+    { L"\xE718", L"nf nodejs",            L"nerd", L"js javascript" },
+    { L"\xE73C", L"nf python",            L"nerd", L"py dev" },
+    { L"\xE7A8", L"nf rust",              L"nerd", L"rs dev" },
+    { L"\xE627", L"nf go",                L"nerd", L"golang dev" },
+    { L"\xE62B", L"nf neovim",            L"nerd", L"nvim vim editor" },
+    { L"\xF308", L"nf docker",            L"nerd", L"container devops" },
+    // Kaomoji
+    { L"\u00AF\\_(\u30C4)_/\u00AF",                    L"shrug",               L"kaomoji", L"idk whatever" },
+    { L"(\u256F\u00B0\u25A1\u00B0)\u256F\uFE35 \u253B\u2501\u253B", L"table flip", L"kaomoji", L"rage angry flip" },
+    { L"\u252C\u2500\u252C\u30CE( \u00BA _ \u00BA\u30CE)", L"unflip table",   L"kaomoji", L"calm fix" },
+    { L"(\u0361\u00B0 \u035C\u0296 \u0361\u00B0)",     L"lenny face",          L"kaomoji", L"smirk funny" },
+    { L"\u0CA0_\u0CA0",                                L"look of disapproval", L"kaomoji", L"stare serious" },
+    { L"(^\u03C9^)",                                   L"happy cat",           L"kaomoji", L"smile cute" },
+    { L"\u30FD(^\u25BD^)\u30CE",                       L"wave happy",          L"kaomoji", L"hi hello" },
+    { L"(T_T)",                                        L"crying",              L"kaomoji", L"sad tears" },
+    { L"(^_^)",                                        L"smile",               L"kaomoji", L"happy" },
+    { L"(o_O)",                                        L"confused",            L"kaomoji", L"what huh" },
+    { L"(*_*)",                                        L"amazed",              L"kaomoji", L"star eyes" },
+    { L"(>\u03C9<)",                                   L"shy excited",         L"kaomoji", L"cute" },
+    { L"o7",                                           L"salute",              L"kaomoji", L"respect aye" },
+    { L"(\u00AC_\u00AC)",                              L"side eye",            L"kaomoji", L"sus doubt" }
+};
+static const int g_glyphCount = (int)(sizeof(g_glyphs) / sizeof(g_glyphs[0]));
+static int g_emojiFiltIdx[160];
+static int g_emojiFiltCount = 0;
+static int g_emojiCat = 0; // 0=all, 1=emoji, 2=nerd, 3=kaomoji
+static int g_emojiVisible = 0;
+static HWND g_emojiPrevHwnd = NULL;
+static RECT g_eRcTab[4], g_eRcWinEmoji;
+
+static void EmojiApplyFilter(void) {
+    wchar_t qRaw[128] = L"", qLow[128] = L"";
+    if (g_hwndEmojiSearch) GetWindowTextW(g_hwndEmojiSearch, qRaw, 128);
+    ToLowerCopyW(qRaw, qLow, 128);
+    const wchar_t* catFilter = (g_emojiCat == 1) ? L"emoji" : (g_emojiCat == 2) ? L"nerd" : (g_emojiCat == 3) ? L"kaomoji" : NULL;
+    int scores[160];
+    g_emojiFiltCount = 0;
+    for (int i = 0; i < g_glyphCount && g_emojiFiltCount < 160; i++) {
+        if (catFilter && wcscmp(g_glyphs[i].cat, catFilter) != 0) continue;
+        wchar_t hay[192];
+        swprintf(hay, 192, L"%s %s %s", g_glyphs[i].name, g_glyphs[i].cat, g_glyphs[i].kw);
+        int sc = FuzzyScoreW(hay, qLow);
+        if (sc >= 0) {
+            g_emojiFiltIdx[g_emojiFiltCount] = i;
+            scores[g_emojiFiltCount] = sc;
+            g_emojiFiltCount++;
+        }
+    }
+    if (qLow[0]) {
+        for (int i = 0; i < g_emojiFiltCount - 1; i++) {
+            for (int j = i + 1; j < g_emojiFiltCount; j++) {
+                if (scores[j] > scores[i]) {
+                    int ts = scores[i]; scores[i] = scores[j]; scores[j] = ts;
+                    int ti = g_emojiFiltIdx[i]; g_emojiFiltIdx[i] = g_emojiFiltIdx[j]; g_emojiFiltIdx[j] = ti;
+                }
+            }
+        }
+    }
+    if (g_hwndEmojiList) {
+        SendMessageW(g_hwndEmojiList, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g_hwndEmojiList, LB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < g_emojiFiltCount; i++) SendMessageW(g_hwndEmojiList, LB_ADDSTRING, 0, (LPARAM)L"");
+        if (g_emojiFiltCount > 0) SendMessageW(g_hwndEmojiList, LB_SETCURSEL, 0, 0);
+        SendMessageW(g_hwndEmojiList, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g_hwndEmojiList, NULL, TRUE);
+    }
+    if (g_hwndEmoji) InvalidateRect(g_hwndEmoji, NULL, FALSE);
+}
+
+static void HideEmojiPicker(void) {
+    if (!g_emojiVisible) return;
+    g_emojiVisible = 0;
+    ShowWindow(g_hwndEmoji, SW_HIDE);
+    BackBufFree(&g_bbEmoji);
+    TrimWorkingSet();
+}
+
+static void EmojiCommitIndex(int filtPos) {
+    if (filtPos < 0 || filtPos >= g_emojiFiltCount) return;
+    const GlyphItem* it = &g_glyphs[g_emojiFiltIdx[filtPos]];
+    g_clipInternalCopy = 1;
+    CopyTextToClipboard(it->glyph);
+    g_clipInternalCopy = 0;
+    HWND prev = g_emojiPrevHwnd;
+    HideEmojiPicker();
+    if (prev && IsWindow(prev)) {
+        ForceForegroundWindow(prev);
+        Sleep(40);
+        SendCtrlV();
+    }
+}
+
+static void OpenNativeWinEmojiPicker(void) {
+    HWND prev = g_emojiPrevHwnd;
+    HideEmojiPicker();
+    if (prev && IsWindow(prev)) ForceForegroundWindow(prev);
+    Sleep(35);
+    SendWinPeriod();
+}
+
+static void ShowEmojiPicker(void) {
+    if (g_emojiVisible) { HideEmojiPicker(); return; }
+    g_emojiPrevHwnd = GetForegroundWindow();
+    int w = Px(580), h = Px(440);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.left + ((wa.right - wa.left) - w) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    SetWindowPos(g_hwndEmoji, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    SetWindowTextW(g_hwndEmojiSearch, L"");
+    EmojiApplyFilter();
+    g_emojiVisible = 1;
+    ShowWindow(g_hwndEmoji, SW_SHOW);
+    ForceForegroundWindow(g_hwndEmoji);
+    SetFocus(g_hwndEmojiSearch);
+}
+
+static void ToggleEmojiPicker(void) {
+    if (g_emojiVisible) HideEmojiPicker();
+    else ShowEmojiPicker();
+}
+
+static LRESULT CALLBACK EmojiSearchProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideEmojiPicker(); return 0; }
+        if (wp == VK_RETURN) {
+            int sel = (int)SendMessageW(g_hwndEmojiList, LB_GETCURSEL, 0, 0);
+            EmojiCommitIndex(sel >= 0 ? sel : 0);
+            return 0;
+        }
+        if (wp == VK_TAB) { g_emojiCat = (g_emojiCat + 1) % 4; EmojiApplyFilter(); return 0; }
+        if (wp == VK_DOWN || (wp == 'N' && (GetKeyState(VK_CONTROL) & 0x8000))) {
+            int cur = (int)SendMessageW(g_hwndEmojiList, LB_GETCURSEL, 0, 0);
+            if (cur + 1 < g_emojiFiltCount) SendMessageW(g_hwndEmojiList, LB_SETCURSEL, cur + 1, 0);
+            return 0;
+        }
+        if (wp == VK_UP || (wp == 'P' && (GetKeyState(VK_CONTROL) & 0x8000))) {
+            int cur = (int)SendMessageW(g_hwndEmojiList, LB_GETCURSEL, 0, 0);
+            if (cur > 0) SendMessageW(g_hwndEmojiList, LB_SETCURSEL, cur - 1, 0);
+            return 0;
+        }
+    }
+    return CallWindowProcW(g_origEmojiSearchProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK EmojiListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_LBUTTONDBLCLK) { EmojiCommitIndex((int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0)); return 0; }
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) { HideEmojiPicker(); return 0; }
+        if (wp == VK_RETURN) { EmojiCommitIndex((int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0)); return 0; }
+    } else if (msg == WM_CHAR && wp >= 32 && wp != 127) {
+        SetFocus(g_hwndEmojiSearch);
+        SendMessageW(g_hwndEmojiSearch, WM_CHAR, wp, lp);
+        return 0;
+    }
+    return CallWindowProcW(g_origEmojiListProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK EmojiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE:
+            g_hwndEmojiSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                Px(34), Px(44), Px(522), Px(22), hwnd, (HMENU)(INT_PTR)ID_EMOJI_SEARCH, g_hInst, NULL);
+            SendMessageW(g_hwndEmojiSearch, WM_SETFONT, (WPARAM)g_fontFilter, TRUE);
+            g_origEmojiSearchProc = (WNDPROC)SetWindowLongPtrW(g_hwndEmojiSearch, GWLP_WNDPROC, (LONG_PTR)EmojiSearchProc);
+            g_hwndEmojiList = CreateWindowExW(0, L"LISTBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                Px(12), Px(82), Px(556), Px(322), hwnd, (HMENU)(INT_PTR)ID_EMOJI_LIST, g_hInst, NULL);
+            SendMessageW(g_hwndEmojiList, LB_SETITEMHEIGHT, 0, Px(34));
+            g_origEmojiListProc = (WNDPROC)SetWindowLongPtrW(g_hwndEmojiList, GWLP_WNDPROC, (LONG_PTR)EmojiListProc);
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_EMOJI_SEARCH && HIWORD(wp) == EN_CHANGE) EmojiApplyFilter();
+            else if (LOWORD(wp) == ID_EMOJI_LIST && HIWORD(wp) == LBN_DBLCLK) EmojiCommitIndex((int)SendMessageW(g_hwndEmojiList, LB_GETCURSEL, 0, 0));
+            return 0;
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            for (int i = 0; i < 4; i++) {
+                if (PtInRect(&g_eRcTab[i], pt)) { g_emojiCat = i; EmojiApplyFilter(); SetFocus(g_hwndEmojiSearch); return 0; }
+            }
+            if (PtInRect(&g_eRcWinEmoji, pt)) { OpenNativeWinEmojiPicker(); return 0; }
+            return 0;
+        }
+        case WM_CTLCOLOREDIT:
+            SetTextColor((HDC)wp, COL_FG); SetBkColor((HDC)wp, COL_CARD); return (LRESULT)g_brCard;
+        case WM_CTLCOLORLISTBOX:
+            return (LRESULT)g_brBg;
+        case WM_DRAWITEM: {
+            LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+            if (dis->CtlID != ID_EMOJI_LIST) break;
+            int idx = (int)dis->itemID;
+            if (idx < 0 || idx >= g_emojiFiltCount) return TRUE;
+            const GlyphItem* it = &g_glyphs[g_emojiFiltIdx[idx]];
+            int sel = (dis->itemState & ODS_SELECTED) != 0;
+            HDC hdc = dis->hDC;
+            RECT r = dis->rcItem;
+            FillRect(hdc, &r, sel ? g_brSel : g_brBg);
+            SetBkMode(hdc, TRANSPARENT);
+            if (sel) {
+                RECT bar = { r.left, r.top + Px(3), r.left + Px(3), r.bottom - Px(3) };
+                SetDCBrushColor(hdc, COL_ACCENT);
+                FillRect(hdc, &bar, (HBRUSH)GetStockObject(DC_BRUSH));
+            }
+            int isKao = (wcscmp(it->cat, L"kaomoji") == 0);
+            int gW = isKao ? Px(140) : Px(44);
+            RECT gr = { r.left + Px(10), r.top, r.left + Px(10) + gW, r.bottom };
+            DrawTextCell(hdc, g_fontRow, it->glyph, &gr, COL_FG, DT_LEFT);
+            RECT nr = { gr.right + Px(6), r.top, r.right - Px(74), r.bottom };
+            DrawTextCell(hdc, g_fontRow, it->name, &nr, COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+            COLORREF cc = COL_MUTED2;
+            if (sel) cc = (wcscmp(it->cat, L"emoji") == 0) ? COL_GREEN : (wcscmp(it->cat, L"nerd") == 0 ? COL_CYAN : COL_PURPLE);
+            RECT cr = { r.right - Px(70), r.top, r.right - Px(10), r.bottom };
+            DrawTextCell(hdc, g_fontSub, it->cat, &cr, cc, DT_RIGHT);
+            return TRUE;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            HDC hdc = BackBufEnsure(&g_bbEmoji, hdcOut, w, h);
+            if (hdc) {
+                FillRect(hdc, &rc, g_brBg);
+                SetBkMode(hdc, TRANSPARENT);
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penAccent);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, oldBr); SelectObject(hdc, oldP);
+                RECT tr = { Px(14), Px(9), Px(84), Px(30) };
+                DrawTextCell(hdc, g_fontRowBold, L"GLYPHS", &tr, COL_ACCENT, DT_LEFT);
+                const wchar_t* cats[4] = { L"ALL", L"EMOJI", L"NERD", L"KAOMOJI" };
+                int tx = Px(88);
+                for (int i = 0; i < 4; i++) {
+                    RECT cr = { tx, Px(8), tx + Px(66), Px(28) };
+                    g_eRcTab[i] = cr;
+                    FillRoundBox(hdc, &cr, Px(4), g_emojiCat == i ? COL_CARD : COL_BG, g_emojiCat == i ? COL_ACCENT : COL_BG, Px(1));
+                    DrawTextCell(hdc, g_fontSub, cats[i], &cr, g_emojiCat == i ? COL_ACCENT : COL_MUTED2, DT_CENTER);
+                    tx += Px(70);
+                }
+                RECT wb = { w - Px(142), Px(8), w - Px(48), Px(28) };
+                g_eRcWinEmoji = wb;
+                FillRoundBox(hdc, &wb, Px(4), COL_CARD, COL_ACCENT, Px(1));
+                DrawTextCell(hdc, g_fontSub, L"Win+. Emoji", &wb, COL_CYAN, DT_CENTER);
+                RECT escR = { w - Px(42), Px(10), w - Px(12), Px(28) };
+                DrawTextCell(hdc, g_fontSub, L"Esc", &escR, COL_MUTED2, DT_RIGHT);
+                RECT sw = { Px(12), Px(36), w - Px(12), Px(72) };
+                FillRoundBox(hdc, &sw, Px(4), COL_CARD, COL_BORDER, Px(1));
+                RECT pr = { Px(18), Px(36), Px(34), Px(72) };
+                DrawTextCell(hdc, g_fontRowBold, L">", &pr, COL_ACCENT, DT_CENTER);
+                RECT fr = { Px(14), h - Px(26), w - Px(14), h - Px(6) };
+                DrawTextCell(hdc, g_fontSub, L"Enter: Copy & Paste  |  Tab: Category  |  Up/Down: Navigate  |  Esc: Close", &fr, COL_MUTED2, DT_LEFT);
+                BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Native Pin-to-Screen & OCR Dispatch ----------------
+static HBITMAP g_pinBmp = NULL;
+static int g_pinOrigW = 0, g_pinOrigH = 0;
+static double g_pinScale = 1.0;
+static int g_pinVisible = 0;
+
+static void ClosePinWindow(void) {
+    if (!g_pinVisible) return;
+    g_pinVisible = 0;
+    ShowWindow(g_hwndPin, SW_HIDE);
+    if (g_pinBmp) { DeleteObject(g_pinBmp); g_pinBmp = NULL; }
+    TrimWorkingSet();
+}
+
+static void SetPinScale(double newScale) {
+    if (newScale < 0.15) newScale = 0.15;
+    if (newScale > 5.0) newScale = 5.0;
+    RECT r; GetWindowRect(g_hwndPin, &r);
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    int bw = Px(2) * 2;
+    int nw = (int)(g_pinOrigW * newScale + 0.5) + bw;
+    int nh = (int)(g_pinOrigH * newScale + 0.5) + bw;
+    if (nw < 80) nw = 80;
+    if (nh < 60) nh = 60;
+    g_pinScale = newScale;
+    SetWindowPos(g_hwndPin, HWND_TOPMOST, cx - nw / 2, cy - nh / 2, nw, nh, SWP_NOACTIVATE);
+    InvalidateRect(g_hwndPin, NULL, FALSE);
+}
+
+static void PinClipboardImage(void) {
+    HBITMAP hCopy = NULL;
+    int bw = 0, bh = 0;
+    if (OpenClipboard(g_hwndBar)) {
+        HBITMAP hSrc = (HBITMAP)GetClipboardData(CF_BITMAP);
+        if (hSrc) {
+            BITMAP bm;
+            if (GetObjectW(hSrc, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+                hCopy = (HBITMAP)CopyImage(hSrc, IMAGE_BITMAP, bm.bmWidth, bm.bmHeight, LR_CREATEDIBSECTION);
+                bw = bm.bmWidth; bh = bm.bmHeight;
+            }
+        }
+        CloseClipboard();
+    }
+    if (!hCopy) {
+        ShowNativeToast(L"Pin", L"No image in clipboard.", COL_AMBER, 2000);
+        return;
+    }
+    if (g_pinBmp) DeleteObject(g_pinBmp);
+    g_pinBmp = hCopy;
+    g_pinOrigW = bw; g_pinOrigH = bh;
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    double maxW = (wa.right - wa.left) * 0.8, maxH = (wa.bottom - wa.top) * 0.8;
+    double sc = 1.0;
+    if (bw > maxW) sc = maxW / bw;
+    if (bh * sc > maxH) sc = maxH / bh;
+    g_pinScale = sc;
+    int bpx = Px(2) * 2;
+    int ww = (int)(bw * sc + 0.5) + bpx, wh = (int)(bh * sc + 0.5) + bpx;
+    if (ww < 80) ww = 80;
+    if (wh < 60) wh = 60;
+    int x = wa.left + ((wa.right - wa.left) - ww) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
+    SetWindowPos(g_hwndPin, HWND_TOPMOST, x, y, ww, wh, SWP_NOACTIVATE);
+    g_pinVisible = 1;
+    ShowWindow(g_hwndPin, SW_SHOW);
+    ForceForegroundWindow(g_hwndPin);
+    InvalidateRect(g_hwndPin, NULL, FALSE);
+}
+
+static void OcrClipboardImage(void) {
+    if (!IsClipboardFormatAvailable(CF_BITMAP) && !IsClipboardFormatAvailable(CF_DIB)) {
+        ShowNativeToast(L"OCR", L"No image in clipboard.", COL_AMBER, 2000);
+        return;
+    }
+    RunPsHidden(L"ocr-pin.ps1", L"ocr");
+}
+
+static LRESULT CALLBACK PinProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            ClosePinWindow();
+            return 0;
+        case WM_MOUSEWHEEL: {
+            short d = GET_WHEEL_DELTA_WPARAM(wp);
+            SetPinScale(g_pinScale * (d > 0 ? 1.12 : (1.0 / 1.12)));
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE || wp == 'Q') ClosePinWindow();
+            else if (wp == 'R') SetPinScale(1.0);
+            else if (wp == VK_OEM_PLUS || wp == VK_ADD) SetPinScale(g_pinScale * 1.15);
+            else if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) SetPinScale(g_pinScale / 1.15);
+            else if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000) && g_pinBmp) {
+                if (OpenClipboard(hwnd)) {
+                    EmptyClipboard();
+                    HBITMAP dup = (HBITMAP)CopyImage(g_pinBmp, IMAGE_BITMAP, g_pinOrigW, g_pinOrigH, 0);
+                    if (dup) SetClipboardData(CF_BITMAP, dup);
+                    CloseClipboard();
+                }
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int b = Px(2);
+            HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+            SetDCBrushColor(hdc, COL_ACCENT);
+            FillRect(hdc, &rc, dcBr);
+            if (g_pinBmp) {
+                HDC mem = CreateCompatibleDC(hdc);
+                HBITMAP old = (HBITMAP)SelectObject(mem, g_pinBmp);
+                SetStretchBltMode(hdc, HALFTONE);
+                StretchBlt(hdc, b, b, rc.right - b * 2, rc.bottom - b * 2, mem, 0, 0, g_pinOrigW, g_pinOrigH, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteDC(mem);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- Native Calendar Popup (Clock Click) ----------------
+static int g_calVisible = 0;
+static int g_calYear = 2026;
+static int g_calMonth = 1; // 1..12
+static int g_calHover = 0; // 0=none, 1=prev, 2=next, 3=title
+static RECT g_cRcPrev, g_cRcNext, g_cRcTitle;
+
+static int CalDaysInMonth(int y, int m) {
+    static const int d[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+    return d[(m - 1) % 12];
+}
+
+// 0=Mon .. 6=Sun (Sakamoto's algorithm converted to Monday-start)
+static int CalFirstWeekdayMon(int y, int m) {
+    static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int yy = y - (m < 3);
+    int sun = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + 1) % 7;
+    return (sun + 6) % 7;
+}
+
+static void CalStepMonth(int delta) {
+    g_calMonth += delta;
+    while (g_calMonth < 1) { g_calMonth += 12; g_calYear--; }
+    while (g_calMonth > 12) { g_calMonth -= 12; g_calYear++; }
+    if (g_hwndCal) InvalidateRect(g_hwndCal, NULL, FALSE);
+}
+
+static void HideCalendarPopup(void) {
+    if (!g_calVisible) return;
+    g_calVisible = 0;
+    g_calHover = 0;
+    ShowWindow(g_hwndCal, SW_HIDE);
+    BackBufFree(&g_bbCal);
+    TrimWorkingSet();
+}
+
+static void ShowCalendarPopup(void) {
+    if (g_calVisible) { HideCalendarPopup(); return; }
+    SYSTEMTIME st; GetLocalTime(&st);
+    g_calYear = st.wYear;
+    g_calMonth = st.wMonth;
+    g_calHover = 0;
+    int w = Px(256), h = Px(248);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - w - Px(12);
+    if (g_rcTopClock.right > g_rcTopClock.left) {
+        x = (g_rcTopClock.left + g_rcTopClock.right) / 2 - w / 2;
+        if (x < wa.left + Px(8)) x = wa.left + Px(8);
+        if (x + w > wa.right - Px(8)) x = wa.right - w - Px(8);
+    }
+    int y = wa.top + Px(6);
+    SetWindowPos(g_hwndCal, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    g_calVisible = 1;
+    ShowWindow(g_hwndCal, SW_SHOW);
+    ForceForegroundWindow(g_hwndCal);
+    SetFocus(g_hwndCal);
+    InvalidateRect(g_hwndCal, NULL, FALSE);
+}
+
+static void ToggleCalendarPopup(void) {
+    if (g_calVisible) HideCalendarPopup();
+    else ShowCalendarPopup();
+}
+
+static LRESULT CALLBACK CalendarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static const wchar_t* MONTHS[12] = {
+        L"January", L"February", L"March", L"April", L"May", L"June",
+        L"July", L"August", L"September", L"October", L"November", L"December"
+    };
+    static const wchar_t* WDAYS[7] = { L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa", L"Su" };
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_calVisible) HideCalendarPopup();
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) HideCalendarPopup();
+            else if (wp == VK_LEFT) CalStepMonth(-1);
+            else if (wp == VK_RIGHT) CalStepMonth(1);
+            else if (wp == VK_HOME || wp == 'T') {
+                SYSTEMTIME st; GetLocalTime(&st);
+                g_calYear = st.wYear; g_calMonth = st.wMonth;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        case WM_MOUSEMOVE: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            int hov = PtInRect(&g_cRcPrev, pt) ? 1 : PtInRect(&g_cRcNext, pt) ? 2 : PtInRect(&g_cRcTitle, pt) ? 3 : 0;
+            if (hov != g_calHover) {
+                g_calHover = hov;
+                InvalidateRect(hwnd, NULL, FALSE);
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetCursor(LoadCursorW(NULL, hov ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_calHover) { g_calHover = 0; InvalidateRect(hwnd, NULL, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&g_cRcPrev, pt)) CalStepMonth(-1);
+            else if (PtInRect(&g_cRcNext, pt)) CalStepMonth(1);
+            else if (PtInRect(&g_cRcTitle, pt)) {
+                SYSTEMTIME st; GetLocalTime(&st);
+                g_calYear = st.wYear; g_calMonth = st.wMonth;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdcOut = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            HDC hdc = BackBufEnsure(&g_bbCal, hdcOut, w, h);
+            if (hdc) {
+                FillRect(hdc, &rc, g_brBg);
+                SetBkMode(hdc, TRANSPARENT);
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+                HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, 0, 0, w, h);
+                SelectObject(hdc, oldBr); SelectObject(hdc, oldP);
+
+                int padX = Px(12);
+                int hdrY = Px(10), hdrH = Px(28);
+                RECT bPrev = { padX, hdrY, padX + Px(28), hdrY + hdrH };
+                RECT bNext = { w - padX - Px(28), hdrY, w - padX, hdrY + hdrH };
+                RECT bTitle = { bPrev.right + Px(4), hdrY, bNext.left - Px(4), hdrY + hdrH };
+                g_cRcPrev = bPrev; g_cRcNext = bNext; g_cRcTitle = bTitle;
+                FillRoundBox(hdc, &bPrev, Px(5), g_calHover == 1 ? COL_HOVER : COL_CARD, g_calHover == 1 ? COL_ACCENT : COL_BORDER, Px(1));
+                DrawTextCell(hdc, g_fontRowBold, L"\u2039", &bPrev, g_calHover == 1 ? COL_CYAN : COL_FG, DT_CENTER);
+                FillRoundBox(hdc, &bNext, Px(5), g_calHover == 2 ? COL_HOVER : COL_CARD, g_calHover == 2 ? COL_ACCENT : COL_BORDER, Px(1));
+                DrawTextCell(hdc, g_fontRowBold, L"\u203A", &bNext, g_calHover == 2 ? COL_CYAN : COL_FG, DT_CENTER);
+                wchar_t title[48];
+                wsprintfW(title, L"%s %d", MONTHS[(g_calMonth - 1) % 12], g_calYear);
+                DrawTextCell(hdc, g_fontRowBold, title, &bTitle, g_calHover == 3 ? COL_CYAN : COL_ACCENT, DT_CENTER);
+
+                int gridX = padX;
+                int cellW = (w - padX * 2) / 7;
+                int wdY = hdrY + hdrH + Px(10);
+                for (int c = 0; c < 7; c++) {
+                    RECT wr = { gridX + c * cellW, wdY, gridX + (c + 1) * cellW, wdY + Px(20) };
+                    DrawTextCell(hdc, g_fontSub, WDAYS[c], &wr, c >= 5 ? COL_MUTED : COL_MUTED2, DT_CENTER);
+                }
+
+                SYSTEMTIME st; GetLocalTime(&st);
+                int days = CalDaysInMonth(g_calYear, g_calMonth);
+                int first = CalFirstWeekdayMon(g_calYear, g_calMonth);
+                int gy = wdY + Px(24);
+                int cellH = Px(26);
+                for (int d = 1; d <= days; d++) {
+                    int slot = first + d - 1;
+                    int r = slot / 7, c = slot % 7;
+                    RECT cr = { gridX + c * cellW + Px(2), gy + r * cellH + Px(1),
+                                gridX + (c + 1) * cellW - Px(2), gy + (r + 1) * cellH - Px(1) };
+                    int isToday = (g_calYear == st.wYear && g_calMonth == st.wMonth && d == st.wDay);
+                    if (isToday) {
+                        FillRoundBox(hdc, &cr, Px(6), COL_ACCENT, COL_ACCENT, 0);
+                    }
+                    wchar_t num[8]; wsprintfW(num, L"%d", d);
+                    DrawTextCell(hdc, isToday ? g_fontRowBold : g_fontSub, num, &cr,
+                                 isToday ? COL_BG : (c >= 5 ? COL_MUTED2 : COL_FG), DT_CENTER);
+                }
+
+                RECT fr = { padX, h - Px(22), w - padX, h - Px(6) };
+                DrawTextCell(hdc, g_fontSub, L"\u2190/\u2192 months  \u00B7  click title: today", &fr, COL_MUTED, DT_CENTER);
+                BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static DWORD WINAPI EventThreadProc(LPVOID param) {
     (void)param;
-    HANDLE handles[11] = {
+    HANDLE handles[16] = {
         g_evCtrlToggle, g_evExposeToggle, g_evTermToggle, g_evStop,
         g_evCtrlPage[0], g_evCtrlPage[1], g_evCtrlPage[2],
-        g_evCtrlPage[3], g_evCtrlPage[4], g_evCtrlPage[5], g_evCtrlPage[6]
+        g_evCtrlPage[3], g_evCtrlPage[4], g_evCtrlPage[5], g_evCtrlPage[6],
+        g_evBatToggle, g_evClipToggle, g_evEmojiToggle, g_evPinClip, g_evOcrClip
     };
     while (InterlockedCompareExchange(&g_running, 0, 0)) {
-        DWORD res = WaitForMultipleObjects(11, handles, FALSE, INFINITE);
+        DWORD res = WaitForMultipleObjects(16, handles, FALSE, INFINITE);
         if (res == WAIT_OBJECT_0) {
             if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_CTRL, 0, 0);
         } else if (res == WAIT_OBJECT_0 + 1) {
@@ -6417,6 +8344,16 @@ static DWORD WINAPI EventThreadProc(LPVOID param) {
         } else if (res >= WAIT_OBJECT_0 + 4 && res <= WAIT_OBJECT_0 + 10) {
             int pg = (int)(res - (WAIT_OBJECT_0 + 4));
             if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_OPEN_CTRL_PAGE, (WPARAM)pg, 0);
+        } else if (res == WAIT_OBJECT_0 + 11) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_BAT, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 12) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_CLIP, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 13) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_TOGGLE_EMOJI, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 14) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_PIN_CLIP, 0, 0);
+        } else if (res == WAIT_OBJECT_0 + 15) {
+            if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_OCR_CLIP, 0, 0);
         } else {
             break;
         }
@@ -6443,6 +8380,15 @@ static void QuitAll(void) {
     if (g_hwndTerm) DestroyWindow(g_hwndTerm);
     if (g_hwndProcMon) DestroyWindow(g_hwndProcMon);
     if (g_hwndQuick) DestroyWindow(g_hwndQuick);
+    if (g_hwndBat) DestroyWindow(g_hwndBat);
+    if (g_hwndClip) DestroyWindow(g_hwndClip);
+    if (g_hwndEmoji) DestroyWindow(g_hwndEmoji);
+    if (g_hwndPin) DestroyWindow(g_hwndPin);
+    if (g_hwndToast) DestroyWindow(g_hwndToast);
+    if (g_hwndCal) DestroyWindow(g_hwndCal);
+    if (g_pinBmp) { DeleteObject(g_pinBmp); g_pinBmp = NULL; }
+    for (int i = 0; i < g_clipHistCount; i++) FreeClipEntry(&g_clipHist[i]);
+    g_clipHistCount = 0;
     if (g_hwndBar) DestroyWindow(g_hwndBar);
     AudioFreeEndpoint();
     if (g_pmPrev) { free(g_pmPrev); g_pmPrev = NULL; }
@@ -6498,6 +8444,11 @@ static void FreeGdiResources(void) {
     BackBufFree(&g_bbTerm);
     BackBufFree(&g_bbPm);
     BackBufFree(&g_bbQuick);
+    BackBufFree(&g_bbBat);
+    BackBufFree(&g_bbClip);
+    BackBufFree(&g_bbEmoji);
+    BackBufFree(&g_bbToast);
+    BackBufFree(&g_bbCal);
     if (g_fontBar) DeleteObject(g_fontBar);
     if (g_fontIcon) DeleteObject(g_fontIcon);
     if (g_fontHead) DeleteObject(g_fontHead);
@@ -6533,12 +8484,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     int optToggleCtrl = 0, optToggleExp = 0, optToggleTerm = 0, optStop = 0, optStatus = 0;
+    int optToggleBat = 0, optToggleClip = 0, optToggleEmoji = 0, optPinClip = 0, optOcrClip = 0;
+    int optRestartWait = 0;
     int optOpenCtrlPage = -1;
     if (argv) {
         for (int i = 1; i < argc; i++) {
             if (_wcsicmp(argv[i], L"--toggle-control") == 0 || _wcsicmp(argv[i], L"--toggle") == 0) optToggleCtrl = 1;
             else if (_wcsicmp(argv[i], L"--toggle-expose") == 0) optToggleExp = 1;
             else if (_wcsicmp(argv[i], L"--toggle-term") == 0) optToggleTerm = 1;
+            else if (_wcsicmp(argv[i], L"--toggle-battery") == 0) optToggleBat = 1;
+            else if (_wcsicmp(argv[i], L"--toggle-clipboard") == 0) optToggleClip = 1;
+            else if (_wcsicmp(argv[i], L"--toggle-emoji") == 0) optToggleEmoji = 1;
+            else if (_wcsicmp(argv[i], L"--pin-clipboard") == 0) optPinClip = 1;
+            else if (_wcsicmp(argv[i], L"--ocr-clipboard") == 0) optOcrClip = 1;
+            else if (_wcsicmp(argv[i], L"--restart-wait") == 0) optRestartWait = 1;
+            else if (_wcsicmp(argv[i], L"--battery-json") == 0) {
+                PrintBatteryJsonToStdout();
+                LocalFree(argv);
+                return 0;
+            }
             else if (_wcsicmp(argv[i], L"--open-control") == 0 && i + 1 < argc) {
                 optOpenCtrlPage = _wtoi(argv[i + 1]);
                 if (optOpenCtrlPage < 0 || optOpenCtrlPage > 6) optOpenCtrlPage = 0;
@@ -6597,11 +8561,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     if (optOpenCtrlPage >= 0 && SignalNamedEvent(g_evCtrlPageNames[optOpenCtrlPage])) return 0;
     if (optToggleExp && SignalNamedEvent(EV_EXPOSE_TOGGLE)) return 0;
     if (optToggleTerm && SignalNamedEvent(EV_TERM_TOGGLE)) return 0;
+    if (optToggleBat && SignalNamedEvent(EV_BAT_TOGGLE)) return 0;
+    if (optToggleClip && SignalNamedEvent(EV_CLIP_TOGGLE)) return 0;
+    if (optToggleEmoji && SignalNamedEvent(EV_EMOJI_TOGGLE)) return 0;
+    if (optPinClip && SignalNamedEvent(EV_PIN_CLIP)) return 0;
+    if (optOcrClip && SignalNamedEvent(EV_OCR_CLIP)) return 0;
 
     HANDLE hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+    if (optRestartWait && hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        for (int w = 0; w < 20; w++) {
+            CloseHandle(hMutex);
+            Sleep(100);
+            hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+            if (hMutex && GetLastError() != ERROR_ALREADY_EXISTS) break;
+        }
+    }
     if (!hMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (optToggleExp) SignalNamedEvent(EV_EXPOSE_TOGGLE);
         else if (optToggleTerm) SignalNamedEvent(EV_TERM_TOGGLE);
+        else if (optToggleBat) SignalNamedEvent(EV_BAT_TOGGLE);
+        else if (optToggleClip) SignalNamedEvent(EV_CLIP_TOGGLE);
+        else if (optToggleEmoji) SignalNamedEvent(EV_EMOJI_TOGGLE);
+        else if (optPinClip) SignalNamedEvent(EV_PIN_CLIP);
+        else if (optOcrClip) SignalNamedEvent(EV_OCR_CLIP);
         else if (optOpenCtrlPage >= 0) SignalNamedEvent(g_evCtrlPageNames[optOpenCtrlPage]);
         else if (optToggleCtrl) SignalNamedEvent(EV_CTRL_TOGGLE);
         if (hMutex) CloseHandle(hMutex);
@@ -6624,6 +8606,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     g_evCtrlToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_TOGGLE);
     g_evExposeToggle = CreateEventW(NULL, FALSE, FALSE, EV_EXPOSE_TOGGLE);
     g_evTermToggle   = CreateEventW(NULL, FALSE, FALSE, EV_TERM_TOGGLE);
+    g_evBatToggle    = CreateEventW(NULL, FALSE, FALSE, EV_BAT_TOGGLE);
+    g_evClipToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CLIP_TOGGLE);
+    g_evEmojiToggle  = CreateEventW(NULL, FALSE, FALSE, EV_EMOJI_TOGGLE);
+    g_evPinClip      = CreateEventW(NULL, FALSE, FALSE, EV_PIN_CLIP);
+    g_evOcrClip      = CreateEventW(NULL, FALSE, FALSE, EV_OCR_CLIP);
     g_evStop         = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_STOP);
     g_evExtRefresh   = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (int i = 0; i < 7; i++) {
@@ -6660,6 +8647,32 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
 
     wc.lpfnWndProc = QuickProc;
     wc.lpszClassName = L"OmarchyQuickWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = BatteryProc;
+    wc.lpszClassName = L"OmarchyBatteryWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = ClipProc;
+    wc.lpszClassName = L"OmarchyClipWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = EmojiProc;
+    wc.lpszClassName = L"OmarchyEmojiWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = PinProc;
+    wc.lpszClassName = L"OmarchyPinWnd";
+    wc.style = CS_DBLCLKS;
+    RegisterClassExW(&wc);
+    wc.style = 0;
+
+    wc.lpfnWndProc = ToastProc;
+    wc.lpszClassName = L"OmarchyToastWnd";
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = CalendarProc;
+    wc.lpszClassName = L"OmarchyCalWnd";
     RegisterClassExW(&wc);
 
     // Create TopBar
@@ -6711,6 +8724,48 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         0, 0, Px(288), Px(236),
         NULL, NULL, hInst, NULL);
 
+    g_hwndBat = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyBatteryWnd", L"Battery & ThinkPad Health",
+        WS_POPUP,
+        0, 0, Px(356), Px(468),
+        NULL, NULL, hInst, NULL);
+
+    g_hwndClip = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyClipWnd", L"Clipboard History",
+        WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, Px(620), Px(430),
+        NULL, NULL, hInst, NULL);
+
+    g_hwndEmoji = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyEmojiWnd", L"Emoji & Glyphs",
+        WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, Px(580), Px(440),
+        NULL, NULL, hInst, NULL);
+
+    g_hwndPin = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyPinWnd", L"Pinned Image",
+        WS_POPUP,
+        0, 0, Px(200), Px(160),
+        NULL, NULL, hInst, NULL);
+
+    g_hwndToast = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        L"OmarchyToastWnd", L"Toast",
+        WS_POPUP,
+        0, 0, Px(320), Px(70),
+        NULL, NULL, hInst, NULL);
+
+    g_hwndCal = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        L"OmarchyCalWnd", L"Calendar",
+        WS_POPUP,
+        0, 0, Px(256), Px(248),
+        NULL, NULL, hInst, NULL);
+
     AddTrayIcon(g_hwndBar);
 
     // One-shot initial Network / WARP status fetch (exits immediately, 0 idle thread)
@@ -6725,6 +8780,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     if (optToggleCtrl) ShowControl();
     else if (optToggleExp) ShowExpose(0);
     else if (optToggleTerm) ShowTermSwitcher();
+    else if (optToggleBat) ShowBatteryFlyout();
+    else if (optToggleClip) ShowClipboardPicker();
+    else if (optToggleEmoji) ShowEmojiPicker();
+    else if (optPinClip) PinClipboardImage();
+    else if (optOcrClip) OcrClipboardImage();
 
     TrimWorkingSet();
 
@@ -6744,6 +8804,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     if (g_evCtrlToggle) CloseHandle(g_evCtrlToggle);
     if (g_evExposeToggle) CloseHandle(g_evExposeToggle);
     if (g_evTermToggle) CloseHandle(g_evTermToggle);
+    if (g_evBatToggle) CloseHandle(g_evBatToggle);
+    if (g_evClipToggle) CloseHandle(g_evClipToggle);
+    if (g_evEmojiToggle) CloseHandle(g_evEmojiToggle);
+    if (g_evPinClip) CloseHandle(g_evPinClip);
+    if (g_evOcrClip) CloseHandle(g_evOcrClip);
     if (g_evStop) CloseHandle(g_evStop);
     if (g_evExtRefresh) CloseHandle(g_evExtRefresh);
     for (int i = 0; i < 7; i++) {

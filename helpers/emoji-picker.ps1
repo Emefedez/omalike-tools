@@ -43,6 +43,19 @@ public static class OmalikeEmojiNative {
 
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+    [DllImport("user32.dll")]
+    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static void SendWinPeriod() {
+        const byte VK_LWIN = 0x5B;
+        const byte VK_OEM_PERIOD = 0xBE;
+        const uint KEYEVENTF_KEYUP = 0x0002;
+        keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_OEM_PERIOD, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_OEM_PERIOD, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
 }
 '@ -ErrorAction SilentlyContinue
 
@@ -368,6 +381,26 @@ foreach ($cat in $CatOrder) {
     $TabButtons[$cat] = $btn
     $tabX += 72
 }
+
+$WinEmojiBtn = New-Object System.Windows.Forms.Label
+$WinEmojiBtn.Text      = 'Win+. Emoji'
+$WinEmojiBtn.Font      = New-Object System.Drawing.Font('Consolas', 7.5, [System.Drawing.FontStyle]::Bold)
+$WinEmojiBtn.ForeColor = $CyanColor
+$WinEmojiBtn.BackColor = $CardColor
+$WinEmojiBtn.TextAlign = 'MiddleCenter'
+$WinEmojiBtn.Cursor    = [System.Windows.Forms.Cursors]::Hand
+$WinEmojiBtn.Location  = New-Object System.Drawing.Point(398, 7)
+$WinEmojiBtn.Size      = New-Object System.Drawing.Size(96, 20)
+$WinEmojiBtn.Add_Click({
+    $Form.Close()
+    [System.Windows.Forms.Application]::DoEvents()
+    if ($PrevHwnd -ne [IntPtr]::Zero) {
+        try { [void][OmalikeEmojiNative]::SetForegroundWindow($PrevHwnd) } catch { }
+    }
+    Start-Sleep -Milliseconds 35
+    try { [OmalikeEmojiNative]::SendWinPeriod() } catch { }
+})
+$Header.Controls.Add($WinEmojiBtn)
 
 $CloseBtn = New-Object System.Windows.Forms.Label
 $CloseBtn.Text      = 'Esc'

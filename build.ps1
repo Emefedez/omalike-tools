@@ -23,7 +23,7 @@ $shellExe = Join-Path $OutDir 'omarchy-shell.exe'
 $shimSrc  = Join-Path $Root 'src\shim.c'
 
 Write-Host "[omalike-tools] Compiling omarchy-shell.exe..." -ForegroundColor Cyan
-$cmd = "`"$vcvars`" && cl /nologo /O2 /MD /GL /Gy /Gw /W3 /D_CRT_SECURE_NO_WARNINGS /Fe:`"$shellExe`" `"$shellSrc`" /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib advapi32.lib ws2_32.lib powrprof.lib dwmapi.lib comctl32.lib psapi.lib ole32.lib"
+$cmd = "`"$vcvars`" && cl /nologo /O2 /MD /GL /Gy /Gw /W3 /D_CRT_SECURE_NO_WARNINGS /Fe:`"$shellExe`" `"$shellSrc`" /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib advapi32.lib ws2_32.lib powrprof.lib dwmapi.lib comctl32.lib psapi.lib ole32.lib setupapi.lib"
 cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
 
