@@ -534,91 +534,325 @@ function Install-SelectedItem {
     }
 }
 
-function Select-InteractiveItem {
-    param($Items, [string]$Query, [double]$Seconds, [bool]$WslSearched)
-    $sel = 0
-    $maxShow = [Math]::Min($Items.Count, [Math]::Max(8, ([Console]::WindowHeight - 7)))
-    $interactive = $true
-    try { [void][Console]::KeyAvailable } catch { $interactive = $false }
+function Draw-MenuRow {
+    param([int]$RowY, [int]$Index, $Item, [bool]$IsSelected, [int]$Width)
+    $labelMax = [Math]::Max(20, $Width - 36)
+    $label = if ($Item.Name) { "$($Item.Id) - $($Item.Name)" } else { $Item.Id }
+    if ($label.Length -gt $labelMax) { $label = $label.Substring(0, $labelMax - 3) + '...' }
+    $ver = if ($Item.Version -and $Item.Version.Length -gt 20) { $Item.Version.Substring(0, 17) + '...' } else { $Item.Version }
+    $badge = if ($Index -lt 9) { "$($Index + 1)" } else { ' ' }
+    [Console]::SetCursorPosition(0, $RowY)
+    if ($IsSelected) {
+        $line = ("> [{0}] {1,-6} {2,-$labelMax} {3}" -f $badge, $Item.Source, $label, $ver)
+        if ($line.Length -lt $Width) { $line = $line.PadRight($Width) }
+        elseif ($line.Length -gt $Width) { $line = $line.Substring(0, $Width) }
+        Write-Host $line -NoNewline -BackgroundColor DarkBlue -ForegroundColor White
+    } else {
+        $col = switch ($Item.Source) { 'winget' { 'Green' } 'github' { 'Magenta' } 'wsl' { 'Yellow' } default { 'Cyan' } }
+        $prefix = "  [$badge] "
+        $srcTxt = ("{0,-6} " -f $Item.Source)
+        $rest = ("{0,-$labelMax} {1}" -f $label, $ver)
+        $total = $prefix.Length + $srcTxt.Length + $rest.Length
+        if ($total -lt $Width) { $rest += (' ' * ($Width - $total)) }
+        elseif ($total -gt $Width) { $rest = $rest.Substring(0, [Math]::Max(0, $Width - $prefix.Length - $srcTxt.Length)) }
+        Write-Host $prefix -NoNewline -ForegroundColor DarkGray
+        Write-Host $srcTxt -NoNewline -ForegroundColor $col
+        Write-Host $rest -NoNewline -ForegroundColor Gray
+    }
+}
 
-    if (-not $interactive) {
-        Write-Host ("Found {0} results in {1:0.00}s:" -f $Items.Count, $Seconds) -ForegroundColor Green
-        for ($i = 0; $i -lt $maxShow; $i++) {
-            $h = $Items[$i]
-            $col = switch ($h.Source) { 'winget' { 'Green' } 'github' { 'Magenta' } 'wsl' { 'Yellow' } default { 'Cyan' } }
-            $label = if ($h.Name) { "$($h.Id) - $($h.Name)" } else { $h.Id }
-            if ($label.Length -gt 60) { $label = $label.Substring(0, 57) + '...' }
-            Write-Host ("  [{0,2}] {1,-6} {2,-60} {3}" -f ($i + 1), $h.Source, $label, $h.Version) -ForegroundColor $col
-        }
-        if (-not $WslSearched -and $HasWsl) {
-            Write-Host '  (WSL stopped — pass --wsl to include Arch/Linux packages)' -ForegroundColor DarkGray
-        }
-        $pick = Read-Host 'Pick # to install (Enter to search again, q to quit)'
-        if (-not $pick) { return 'search' }
-        if ($pick.Trim() -in @('q', 'quit', 'exit')) { return 'quit' }
-        $idx = 0
-        if ([int]::TryParse($pick.Trim(), [ref]$idx) -and $idx -ge 1 -and $idx -le $Items.Count) {
-            return $Items[$idx - 1]
-        }
-        return 'search'
+function Start-LiveSearch {
+    param([string]$Query, [System.Management.Automation.Runspaces.RunspacePool]$Pool)
+    $jobs = New-Object System.Collections.Generic.List[object]
+    $wslReady = (-not $WingetOnly -and $HasWsl -and ($IncludeWsl -or (Test-WslRunning)))
+
+    if (-not $WslOnly -and $HasWinget) {
+        $ps = [powershell]::Create(); $ps.RunspacePool = $Pool
+        [void]$ps.AddScript({
+            param($q, $exact, $allSrc)
+            $argsList = @('search', $q, '--accept-source-agreements', '--count', '15')
+            if (-not $allSrc) { $argsList += @('--source', 'winget') }
+            if ($exact) { $argsList += '--exact' }
+            $lines = @(& winget @argsList 2>$null)
+            $items = @()
+            $sepIdx = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^-{5,}$') { $sepIdx = $i; break } }
+            if ($sepIdx -gt 0) {
+                $hdr = $lines[$sepIdx - 1]; $idPos = $hdr.IndexOf('Id'); $verPos = $hdr.IndexOf('Version')
+                if ($idPos -gt 0) {
+                    for ($i = $sepIdx + 1; $i -lt $lines.Count; $i++) {
+                        $ln = $lines[$i]; if (-not $ln -or $ln.Length -le $idPos) { continue }
+                        $name = $ln.Substring(0, [Math]::Min($idPos, $ln.Length)).Trim()
+                        if ($verPos -gt $idPos) {
+                            $id = $ln.Substring($idPos, [Math]::Min($verPos - $idPos, $ln.Length - $idPos)).Trim()
+                            $ver = if ($ln.Length -gt $verPos) { ($ln.Substring($verPos).Trim() -split '\s+')[0] } else { '' }
+                        } else { $id = ($ln.Substring($idPos).Trim() -split '\s+')[0]; $ver = '' }
+                        if ($id -and $id -notmatch '[\u2026]') {
+                            $items += [pscustomobject]@{ Source = 'winget'; Name = $name; Id = $id; Version = $ver; Url = ''; AssetName = ''; AssetUrl = '' }
+                        }
+                    }
+                }
+            }
+            return $items
+        }).AddArgument($Query).AddArgument($Exact).AddArgument($AllSources)
+        $jobs.Add(@{ Name = 'winget'; PS = $ps; Handle = $ps.BeginInvoke(); Done = $false })
     }
 
-    while ($true) {
-        try { Clear-Host } catch {}
+    if (-not $WslOnly -and -not $WingetOnly) {
+        $ps = [powershell]::Create(); $ps.RunspacePool = $Pool
+        [void]$ps.AddScript({
+            param($q)
+            $headers = @{ 'User-Agent' = 'wpkg-omalike' }
+            $items = @()
+            try {
+                $sr = Invoke-RestMethod -Uri ("https://api.github.com/search/repositories?q=" + [uri]::EscapeDataString($q) + "&per_page=3") -Headers $headers -TimeoutSec 4
+                if (-not $sr.items) { return $items }
+                foreach ($repoItem in $sr.items) {
+                    try {
+                        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($repoItem.full_name)/releases/latest" -Headers $headers -TimeoutSec 3
+                        $winAssets = @($rel.assets | Where-Object { $_.name -match '\.(exe|msi|zip)$' -and $_.name -notmatch '(arm64|aarch64|linux|darwin|macos|osx)' })
+                        $asset = $winAssets | Where-Object { $_.name -match '(win|windows).*(x86_64|x64|amd64)|(x86_64|x64|amd64).*(win|windows)' } | Select-Object -First 1
+                        if (-not $asset) { $asset = $winAssets | Where-Object { $_.name -match '(x86_64|x64|amd64)' } | Select-Object -First 1 }
+                        if ($asset) {
+                            $items += [pscustomobject]@{ Source = 'github'; Name = [string]$repoItem.description; Id = $repoItem.full_name; Version = "$($rel.tag_name)"; Url = $rel.html_url; AssetName = $asset.name; AssetUrl = $asset.browser_download_url }
+                        }
+                    } catch {}
+                }
+            } catch {}
+            return $items
+        }).AddArgument($Query)
+        $jobs.Add(@{ Name = 'github'; PS = $ps; Handle = $ps.BeginInvoke(); Done = $false })
+    }
+
+    if ($wslReady) {
+        $ps = [powershell]::Create(); $ps.RunspacePool = $Pool
+        [void]$ps.AddScript({
+            param($q, $distro)
+            $items = @(); $wslArgs = @()
+            if ($distro) { $wslArgs += @('-d', $distro) }
+            $qq = "'" + ($q -replace "'", "'`"'`"'") + "'"
+            $probe = "if command -v pacman >/dev/null 2>&1; then [ -f /var/lib/pacman/sync/core.db ] && pacman -Ss $qq 2>/dev/null | head -n 15; elif command -v apt-cache >/dev/null 2>&1; then apt-cache search $qq 2>/dev/null | head -n 10; fi"
+            $out = @(& wsl @wslArgs -- sh -lc $probe 2>$null)
+            for ($i = 0; $i -lt $out.Count; $i++) {
+                $ln = $out[$i]
+                if ($ln -match '^[a-z0-9_-]+/(\S+)\s+(\S+)') {
+                    $pkg = $Matches[1]; $ver = $Matches[2]
+                    $desc = if ($i + 1 -lt $out.Count -and $out[$i + 1] -match '^\s+') { $out[$i + 1].Trim() } else { '' }
+                    $items += [pscustomobject]@{ Source = 'wsl'; Name = $desc; Id = $pkg; Version = $ver; Url = ''; AssetName = ''; AssetUrl = '' }
+                }
+            }
+            return $items
+        }).AddArgument($Query).AddArgument($Distro)
+        $jobs.Add(@{ Name = 'wsl'; PS = $ps; Handle = $ps.BeginInvoke(); Done = $false })
+    }
+    return $jobs
+}
+
+function Invoke-LiveUI {
+    $interactive = $true
+    try { [void][Console]::KeyAvailable } catch { $interactive = $false }
+    if (-not $interactive) {
+        $line = Read-Host 'wpkg>'
+        if (-not $line -or $line.Trim() -in @('q','quit','exit')) { return }
+        $res = Search-AllSources $line.Trim()
+        for ($i = 0; $i -lt $res.Items.Count; $i++) {
+            $h = $res.Items[$i]
+            Write-Host ("  [{0,2}] {1,-6} {2} {3}" -f ($i + 1), $h.Source, $h.Id, $h.Version)
+        }
+        return
+    }
+
+    $pool = [runspacefactory]::CreateRunspacePool(1, 4)
+    $pool.Open()
+    $width = [Math]::Max(60, [Console]::WindowWidth - 1)
+    $listTop = 3
+    $maxShow = [Math]::Max(6, [Console]::WindowHeight - 6)
+    $origCursorVis = $true
+    try { $origCursorVis = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch {}
+
+    $query = ''
+    $items = New-Object System.Collections.Generic.List[object]
+    $sel = 0
+    $jobs = @()
+    $lastKeyTime = [DateTime]::MinValue
+    $pendingSearch = $false
+    $activeQuery = ''
+    $status = 'Type to search  (results stream live)'
+    $searchSw = [Diagnostics.Stopwatch]::new()
+
+    $drawHeader = {
+        [Console]::SetCursorPosition(0, 0)
         Show-TierBar
-        Write-Host ("  Query: {0}  ({1} hits in {2:0.00}s)" -f $Query, $Items.Count, $Seconds) -ForegroundColor White
-        if (-not $WslSearched -and $HasWsl) {
-            Write-Host '  (WSL stopped — restart with --wsl to include Linux packages)' -ForegroundColor DarkGray
-        }
-        Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
+        [Console]::SetCursorPosition(0, 1)
+        $prompt = "  > $query"
+        if ($prompt.Length -lt ($width - 30)) { $prompt = $prompt.PadRight($width - 30) }
+        Write-Host $prompt -NoNewline -ForegroundColor White
+        $st = $status.PadLeft(28)
+        if ($st.Length -gt 28) { $st = $st.Substring(0, 28) }
+        Write-Host $st -NoNewline -ForegroundColor DarkCyan
+        [Console]::SetCursorPosition(0, 2)
+        Write-Host ('  ' + ('-' * [Math]::Min(78, $width - 2))) -NoNewline -ForegroundColor DarkGray
+    }
 
+    $drawList = {
         for ($i = 0; $i -lt $maxShow; $i++) {
-            $h = $Items[$i]
-            $label = if ($h.Name) { "$($h.Id) - $($h.Name)" } else { $h.Id }
-            if ($label.Length -gt 52) { $label = $label.Substring(0, 49) + '...' }
-            $badge = if ($i -lt 9) { "$($i + 1)" } else { ' ' }
-            if ($i -eq $sel) {
-                Write-Host ("> [{0}] {1,-6} {2,-52} {3}" -f $badge, $h.Source, $label, $h.Version) -BackgroundColor DarkBlue -ForegroundColor White
+            if ($i -lt $items.Count) {
+                Draw-MenuRow -RowY ($listTop + $i) -Index $i -Item $items[$i] -IsSelected ($i -eq $sel) -Width $width
             } else {
-                $col = switch ($h.Source) { 'winget' { 'Green' } 'github' { 'Magenta' } 'wsl' { 'Yellow' } default { 'Cyan' } }
-                Write-Host ("  [{0}] " -f $badge) -NoNewline -ForegroundColor DarkGray
-                Write-Host ("{0,-6} " -f $h.Source) -NoNewline -ForegroundColor $col
-                Write-Host ("{0,-52} {1}" -f $label, $h.Version) -ForegroundColor Gray
+                [Console]::SetCursorPosition(0, $listTop + $i)
+                Write-Host (' ' * $width) -NoNewline
             }
         }
-        Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
-        Write-Host '  [Up/Dn] Move  [Enter / 1-9] Install  [i] Info  [s] Search  [q/Esc] Quit' -ForegroundColor DarkGray
+        [Console]::SetCursorPosition(0, $listTop + $maxShow)
+        Write-Host ('  ' + ('-' * [Math]::Min(78, $width - 2))) -NoNewline -ForegroundColor DarkGray
+        [Console]::SetCursorPosition(0, $listTop + $maxShow + 1)
+        $hint = '  [Type] Live search  [Up/Dn] Move  [Enter] Install  [Ctrl+I] Info  [Esc] Quit'
+        Write-Host $hint.PadRight($width) -NoNewline -ForegroundColor DarkGray
+    }
 
-        $key = [Console]::ReadKey($true)
-        switch ($key.Key) {
-            'UpArrow'   { $sel = if ($sel -gt 0) { $sel - 1 } else { $maxShow - 1 } }
-            'DownArrow' { $sel = if ($sel -lt $maxShow - 1) { $sel + 1 } else { 0 } }
-            'Enter'     { return $Items[$sel] }
-            'Escape'    { return 'quit' }
-            'Q'         { return 'quit' }
-            'S'         { return 'search' }
-            'I'         {
-                $cur = $Items[$sel]
-                Write-Host ''
-                Write-Host "  Source : $($cur.Source)" -ForegroundColor Cyan
-                Write-Host "  ID     : $($cur.Id)" -ForegroundColor White
-                if ($cur.Name)    { Write-Host "  Name   : $($cur.Name)" }
-                if ($cur.Version) { Write-Host "  Version: $($cur.Version)" }
-                if ($cur.Url)     { Write-Host "  URL    : $($cur.Url)" -ForegroundColor DarkCyan }
-                if ($cur.Source -eq 'winget') {
-                    & winget show --id $cur.Id --exact --accept-source-agreements 2>$null | Select-Object -First 14
+    $cancelJobs = {
+        foreach ($j in $jobs) {
+            try { if (-not $j.Done) { [void]$j.PS.Stop() } } catch {}
+            try { $j.PS.Dispose() } catch {}
+        }
+        $script:jobs = @()
+    }
+
+    try { Clear-Host } catch {}
+    & $drawHeader
+    & $drawList
+
+    try {
+        while ($true) {
+            # 1. Poll running background search jobs & stream results live!
+            $anyRunning = $false
+            $addedAny = $false
+            foreach ($j in $jobs) {
+                if (-not $j.Done) {
+                    if ($j.Handle.IsCompleted) {
+                        $j.Done = $true
+                        try {
+                            $out = $j.PS.EndInvoke($j.Handle)
+                            foreach ($x in $out) { if ($x) { $items.Add($x); $addedAny = $true } }
+                        } catch {}
+                        try { $j.PS.Dispose() } catch {}
+                    } else {
+                        $anyRunning = $true
+                    }
                 }
-                Write-Host ''
-                [void](Read-Host 'Press Enter to continue')
             }
-            default {
-                $ch = $key.KeyChar
-                if ($ch -ge '1' -and $ch -le '9') {
-                    $idx = [int][string]$ch - 1
-                    if ($idx -lt $maxShow) { return $Items[$idx] }
+            if ($addedAny) {
+                if ($sel -ge $items.Count) { $sel = [Math]::Max(0, $items.Count - 1) }
+                $status = if ($anyRunning) { "$($items.Count) hits (searching...)" } else { "$($items.Count) hits in $("{0:0.00}s" -f $searchSw.Elapsed.TotalSeconds)" }
+                & $drawHeader
+                & $drawList
+            } elseif (-not $anyRunning -and $searchSw.IsRunning) {
+                $searchSw.Stop()
+                $status = "$($items.Count) hits in $("{0:0.00}s" -f $searchSw.Elapsed.TotalSeconds)"
+                & $drawHeader
+            }
+
+            # 2. Debounced live search trigger (180ms after typing stops)
+            if ($pendingSearch -and (([DateTime]::UtcNow - $lastKeyTime).TotalMilliseconds -ge 180)) {
+                $pendingSearch = $false
+                foreach ($j in $jobs) {
+                    try { if (-not $j.Done) { [void]$j.PS.Stop() } } catch {}
+                    try { $j.PS.Dispose() } catch {}
                 }
+                $jobs = @()
+                $items.Clear()
+                $sel = 0
+                if ($query.Trim().Length -ge 2) {
+                    $activeQuery = $query.Trim()
+                    $status = 'searching...'
+                    $searchSw.Restart()
+                    $jobs = Start-LiveSearch -Query $activeQuery -Pool $pool
+                } else {
+                    $searchSw.Stop()
+                    $status = 'Type 2+ chars to search'
+                }
+                & $drawHeader
+                & $drawList
+            }
+
+            # 3. Non-blocking keyboard handling (flicker-free partial redraws!)
+            if ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                switch ($key.Key) {
+                    'Escape' { return }
+                    'UpArrow' {
+                        if ($items.Count -gt 0) {
+                            $cnt = [Math]::Min($items.Count, $maxShow)
+                            $old = $sel
+                            $sel = if ($sel -gt 0) { $sel - 1 } else { $cnt - 1 }
+                            Draw-MenuRow -RowY ($listTop + $old) -Index $old -Item $items[$old] -IsSelected $false -Width $width
+                            Draw-MenuRow -RowY ($listTop + $sel) -Index $sel -Item $items[$sel] -IsSelected $true -Width $width
+                        }
+                    }
+                    'DownArrow' {
+                        if ($items.Count -gt 0) {
+                            $cnt = [Math]::Min($items.Count, $maxShow)
+                            $old = $sel
+                            $sel = if ($sel -lt $cnt - 1) { $sel + 1 } else { 0 }
+                            Draw-MenuRow -RowY ($listTop + $old) -Index $old -Item $items[$old] -IsSelected $false -Width $width
+                            Draw-MenuRow -RowY ($listTop + $sel) -Index $sel -Item $items[$sel] -IsSelected $true -Width $width
+                        }
+                    }
+                    'Enter' {
+                        if ($items.Count -gt 0) {
+                            $picked = $items[$sel]
+                            foreach ($j in $jobs) { try { if (-not $j.Done) { [void]$j.PS.Stop() } } catch {}; try { $j.PS.Dispose() } catch {} }
+                            $jobs = @()
+                            try { [Console]::CursorVisible = $origCursorVis; Clear-Host } catch {}
+                            Install-SelectedItem $picked
+                            Write-Host ''
+                            [void](Read-Host 'Press Enter to return to wpkg')
+                            try { [Console]::CursorVisible = $false; Clear-Host } catch {}
+                            & $drawHeader
+                            & $drawList
+                        }
+                    }
+                    'Backspace' {
+                        if ($query.Length -gt 0) {
+                            $query = $query.Substring(0, $query.Length - 1)
+                            $lastKeyTime = [DateTime]::UtcNow
+                            $pendingSearch = $true
+                            & $drawHeader
+                        }
+                    }
+                    default {
+                        if ($key.Modifiers -eq 'Control' -and $key.Key -eq 'I' -and $items.Count -gt 0) {
+                            $cur = $items[$sel]
+                            try { [Console]::CursorVisible = $origCursorVis; Clear-Host } catch {}
+                            Write-Host "  Source : $($cur.Source)" -ForegroundColor Cyan
+                            Write-Host "  ID     : $($cur.Id)" -ForegroundColor White
+                            if ($cur.Name)    { Write-Host "  Name   : $($cur.Name)" }
+                            if ($cur.Version) { Write-Host "  Version: $($cur.Version)" }
+                            if ($cur.Url)     { Write-Host "  URL    : $($cur.Url)" -ForegroundColor DarkCyan }
+                            if ($cur.Source -eq 'winget') {
+                                & winget show --id $cur.Id --exact --accept-source-agreements 2>$null | Select-Object -First 16
+                            }
+                            Write-Host ''
+                            [void](Read-Host 'Press Enter to return')
+                            try { [Console]::CursorVisible = $false; Clear-Host } catch {}
+                            & $drawHeader
+                            & $drawList
+                        } elseif ($key.KeyChar -and -not [char]::IsControl($key.KeyChar)) {
+                            $query += $key.KeyChar
+                            $lastKeyTime = [DateTime]::UtcNow
+                            $pendingSearch = $true
+                            & $drawHeader
+                        }
+                    }
+                }
+            } else {
+                Start-Sleep -Milliseconds 16
             }
         }
+    } finally {
+        foreach ($j in $jobs) { try { if (-not $j.Done) { [void]$j.PS.Stop() } } catch {}; try { $j.PS.Dispose() } catch {} }
+        $pool.Close(); $pool.Dispose()
+        try { [Console]::CursorVisible = $origCursorVis; Clear-Host } catch {}
     }
 }
 
@@ -626,33 +860,7 @@ $ExitCode = 0
 
 switch ($Command) {
     'ui' {
-        try { Clear-Host } catch {}
-        Show-TierBar
-        Write-Host '  Type a query to search, "i <pkg>" to install directly, or "q" to quit.' -ForegroundColor DarkGray
-        while ($true) {
-            Write-Host ''
-            $line = Read-Host 'wpkg>'
-            if (-not $line) { continue }
-            $trim = $line.Trim()
-            if ($trim -in @('q', 'quit', 'exit')) { break }
-            if ($trim -match '^(?:i|install)\s+(.+)$') {
-                & $MyInvocation.MyCommand.Path install $Matches[1].Trim()
-                continue
-            }
-            Write-Host "Searching '$trim'..." -ForegroundColor DarkGray
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $res = Search-AllSources $trim
-            $sw.Stop()
-            if ($res.Items.Count -eq 0) {
-                Write-Host ("No matches found ({0:0.00}s)." -f $sw.Elapsed.TotalSeconds) -ForegroundColor Yellow
-                continue
-            }
-            $action = Select-InteractiveItem -Items $res.Items -Query $trim -Seconds $sw.Elapsed.TotalSeconds -WslSearched $res.WslSearched
-            if ($action -eq 'quit') { break }
-            if ($action -eq 'search') { continue }
-            Install-SelectedItem $action
-            Write-Host ''
-        }
+        Invoke-LiveUI
     }
     'search' {
         if ($Targets.Count -eq 0) { Write-Error 'Usage: wpkg search <query>'; exit 2 }
