@@ -3,7 +3,7 @@
 name=cloudflare-warp
 label=1.1.1.1
 interval_sec=5
-status_cmd=cmd.exe /d /c if exist "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" ("C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status 2>nul) else (echo N/A)
+status_cmd="C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status
 click_cmd=cmd.exe /d /c if exist "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" (("C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" status 2>nul | findstr /i /c:": Connected" >nul) && "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" disconnect || "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe" connect)
 on_match=: Connected
 color_on=#7dcfff
