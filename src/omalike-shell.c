@@ -808,14 +808,25 @@ static int GetHardwareBrightnessPct(void) {
 static void SetHardwareBrightnessPct(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    // 1. Update Windows Power Manager (both AC and DC)
     GUID* pActive = NULL;
     if (PowerGetActiveScheme(NULL, &pActive) == ERROR_SUCCESS && pActive) {
-        SYSTEM_POWER_STATUS sps;
-        int onBat = (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0);
-        if (onBat) PowerWriteDCValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
-        else       PowerWriteACValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
+        PowerWriteACValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
+        PowerWriteDCValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
         PowerSetActiveScheme(NULL, pActive);
         LocalFree(pActive);
+    }
+    // 2. Also notify the \\.\LCD ACPI driver directly so Fn+F6 sees 99% every time
+    HANDLE h = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        LCD_DISPLAY_BRIGHTNESS db;
+        db.ucDisplayPolicy = 3;
+        db.ucACBrightness = (BYTE)pct;
+        db.ucDCBrightness = (BYTE)pct;
+        DWORD ret = 0;
+        DeviceIoControl(h, 0x0023049Cu, &db, sizeof(db), NULL, 0, &ret, NULL);
+        CloseHandle(h);
     }
     g_lastHwBright = pct;
     g_hwSetCooldownUntil = GetTickCount() + 35;
