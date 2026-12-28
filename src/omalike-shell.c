@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <math.h>
 
 // Unified native Win32 GlazeWM desktop shell (TopBar + T480s Control + Expose)
 // Replaces 3 duplicate .NET CLR processes (topbar.exe + control.exe + expose.exe)
@@ -49,6 +50,8 @@
 #define WM_APP_PIN_CLIP        (WM_APP + 55)
 #define WM_APP_OCR_CLIP        (WM_APP + 56)
 #define WM_APP_MEDIA_UPDATED   (WM_APP + 57)
+#define WM_APP_WIN_NUM         (WM_APP + 58)
+#define WM_APP_VIVID_STEP      (WM_APP + 59)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
@@ -56,6 +59,7 @@
 #define TIMER_PROCMON          4
 #define TIMER_BAT_FLYOUT       5
 #define TIMER_TOAST            6
+#define TIMER_VIVID_OSD        7
 
 #define ID_TRAY_OPEN           1001
 #define ID_TRAY_QUIT           1002
@@ -84,9 +88,12 @@
 #define COL_CRIT    RGB(247, 118, 142)
 
 // Power scheme GUIDs
-static const GUID GUID_HIGH_PERF = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
-static const GUID GUID_BALANCED  = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
-static const GUID GUID_SAVER     = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+static const GUID GUID_HIGH_PERF       = { 0x8c5e7fda, 0xe8bf, 0x4a96, { 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c } };
+static const GUID GUID_BALANCED        = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+static const GUID GUID_SAVER           = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
+static const GUID GUID_SUB_PROCESSOR   = { 0x54533251, 0x82be, 0x4824, { 0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00 } };
+static const GUID GUID_PROCTHROTTLEMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
+static const GUID GUID_VIDEO_BRIGHTNESS_NOTIFY = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
 
 // Named sync objects (backwards compatible with existing scripts)
 #define MUTEX_NAME         L"Global\\OmarchyShellDaemon"
@@ -586,6 +593,16 @@ static int g_toolStartExpose = 1;
 static int g_toolHotbar = 1;
 static int g_toolAutoPower = 1;
 static int g_toolExtensions = 1;
+static int g_toolNoTurboAc = 0;
+static int g_brightBoost = 0;
+static int g_brightBoostLvl = 0; // 0=normal (100%), 1..5 = 120%..200% Vivid gamma overdrive
+static int g_lastHwBright = 100;
+static int g_hwBrightInited = 0;
+static HPOWERNOTIFY g_hBrightNotify = NULL;
+static HWND g_hwndVividOsd = NULL;
+static HHOOK g_kbHook = NULL;
+static int g_winNumFired = 0;
+static int g_barFullscreen = 0;
 static RECT g_rcCompactAllChk;
 static RECT g_rcCompactGroupChk;
 static int g_expSel = 0;
@@ -733,7 +750,282 @@ static void SetPowerScheme(const GUID* scheme) {
     PowerSetActiveScheme(NULL, scheme);
 }
 
+static int ReadNoTurboAcState(void) {
+    GUID* pActive = NULL;
+    DWORD val = 100;
+    if (PowerGetActiveScheme(NULL, &pActive) == ERROR_SUCCESS && pActive) {
+        PowerReadACValueIndex(NULL, pActive, &GUID_SUB_PROCESSOR, &GUID_PROCTHROTTLEMAX, &val);
+        LocalFree(pActive);
+    }
+    return (val <= 99) ? 1 : 0;
+}
+
+static void ApplyNoTurboAcState(int disableTurbo) {
+    DWORD target = disableTurbo ? 99 : 100;
+    PowerWriteACValueIndex(NULL, &GUID_BALANCED, &GUID_SUB_PROCESSOR, &GUID_PROCTHROTTLEMAX, target);
+    PowerWriteACValueIndex(NULL, &GUID_HIGH_PERF, &GUID_SUB_PROCESSOR, &GUID_PROCTHROTTLEMAX, target);
+    PowerWriteACValueIndex(NULL, &GUID_SAVER, &GUID_SUB_PROCESSOR, &GUID_PROCTHROTTLEMAX, target);
+    GUID* pActive = NULL;
+    if (PowerGetActiveScheme(NULL, &pActive) == ERROR_SUCCESS && pActive) {
+        PowerWriteACValueIndex(NULL, pActive, &GUID_SUB_PROCESSOR, &GUID_PROCTHROTTLEMAX, target);
+        PowerSetActiveScheme(NULL, pActive);
+        LocalFree(pActive);
+    }
+    g_toolNoTurboAc = disableTurbo ? 1 : 0;
+    if (g_hwndBat && IsWindowVisible(g_hwndBat)) InvalidateRect(g_hwndBat, NULL, FALSE);
+    if (g_hwndCtrl && IsWindowVisible(g_hwndCtrl)) InvalidateRect(g_hwndCtrl, NULL, FALSE);
+}
+
+static void ShowVividOsd(int level);
+
+static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
+    if (level < 0) level = 0;
+    if (level > 5) level = 5;
+    static const double kGammas[6] = { 1.00, 1.12, 1.22, 1.32, 1.44, 1.56 };
+    static const double kLifts[6]  = { 1.00, 1.02, 1.04, 1.05, 1.06, 1.08 };
+    WORD ramp[3][256];
+    for (int i = 0; i < 256; i++) {
+        double v;
+        if (level > 0) {
+            double x = (double)i / 255.0;
+            double y = pow(x, 1.0 / kGammas[level]) * kLifts[level];
+            if (y > 1.0) y = 1.0;
+            v = y * 65535.0;
+        } else {
+            v = (double)i * 257.0;
+        }
+        if (v < 0.0) v = 0.0;
+        if (v > 65535.0) v = 65535.0;
+        WORD w = (WORD)(v + 0.5);
+        ramp[0][i] = w;
+        ramp[1][i] = w;
+        ramp[2][i] = w;
+    }
+    int applied = 0;
+    DISPLAY_DEVICEW dd;
+    ZeroMemory(&dd, sizeof(dd));
+    dd.cb = sizeof(dd);
+    for (DWORD idx = 0; EnumDisplayDevicesW(NULL, idx, &dd, 0); idx++) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+        HDC hdc = CreateDCW(L"DISPLAY", dd.DeviceName, NULL, NULL);
+        if (hdc) {
+            if (SetDeviceGammaRamp(hdc, ramp)) applied = 1;
+            DeleteDC(hdc);
+        }
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
+    if (!applied) {
+        HDC hdc = GetDC(NULL);
+        if (hdc) {
+            SetDeviceGammaRamp(hdc, ramp);
+            ReleaseDC(NULL, hdc);
+        }
+    }
+    g_brightBoostLvl = level;
+    g_brightBoost = (level > 0) ? 1 : 0;
+    if (showOsd) ShowVividOsd(level);
+    if (g_hwndCtrl && IsWindowVisible(g_hwndCtrl)) InvalidateRect(g_hwndCtrl, NULL, FALSE);
+}
+
+static void ApplyGammaBrightBoost(int enable) {
+    ApplyGammaBrightBoostLevel(enable ? 4 : 0, 1);
+}
+
+static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_TIMER:
+            if (wp == TIMER_VIVID_OSD) {
+                KillTimer(hwnd, TIMER_VIVID_OSD);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            HBRUSH bgBr = CreateSolidBrush(COL_BG);
+            HPEN bPen = CreatePen(PS_SOLID, Px(1), g_brightBoostLvl > 0 ? COL_AMBER : COL_CYAN);
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, bgBr);
+            HPEN oldPen = (HPEN)SelectObject(hdc, bPen);
+            RoundRect(hdc, 0, 0, w, h, Px(12), Px(12));
+            SelectObject(hdc, oldPen);
+            SelectObject(hdc, oldBr);
+            DeleteObject(bPen);
+            DeleteObject(bgBr);
+
+            SetBkMode(hdc, TRANSPARENT);
+            int pct = 100 + g_brightBoostLvl * 20;
+            wchar_t titleBuf[48], pctBuf[24];
+            lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BRIGHTNESS" : L"\u2600  BRIGHTNESS");
+            wsprintfW(pctBuf, L"%d%%", pct);
+
+            HFONT oldF = (HFONT)SelectObject(hdc, g_fontRowBold ? g_fontRowBold : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+            SetTextColor(hdc, g_brightBoostLvl > 0 ? COL_AMBER : COL_CYAN);
+            RECT rT = { Px(14), Px(10), w - Px(68), Px(30) };
+            DrawTextW(hdc, titleBuf, -1, &rT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SetTextColor(hdc, COL_FG);
+            RECT rP = { w - Px(68), Px(10), w - Px(14), Px(30) };
+            DrawTextW(hdc, pctBuf, -1, &rP, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(hdc, oldF);
+
+            // Two-zone bar: left half = 0..100% hardware (cyan), right half = 100..200% Vivid (amber)
+            RECT barBg = { Px(14), Px(38), w - Px(14), Px(48) };
+            HBRUSH trackBr = CreateSolidBrush(COL_CARD);
+            FillRect(hdc, &barBg, trackBr);
+            DeleteObject(trackBr);
+
+            int totalW = barBg.right - barBg.left;
+            int halfW = totalW / 2;
+            RECT hwBar = { barBg.left, barBg.top, barBg.left + halfW, barBg.bottom };
+            HBRUSH cyanBr = CreateSolidBrush(COL_CYAN);
+            FillRect(hdc, &hwBar, cyanBr);
+            DeleteObject(cyanBr);
+
+            if (g_brightBoostLvl > 0) {
+                int extraW = (totalW - halfW) * g_brightBoostLvl / 5;
+                RECT ovBar = { barBg.left + halfW, barBg.top, barBg.left + halfW + extraW, barBg.bottom };
+                HBRUSH ambBr = CreateSolidBrush(COL_AMBER);
+                FillRect(hdc, &ovBar, ambBr);
+                DeleteObject(ambBr);
+            }
+            // Divider tick at 100%
+            RECT midTick = { barBg.left + halfW - 1, barBg.top - Px(2), barBg.left + halfW + 1, barBg.bottom + Px(2) };
+            HBRUSH fgBr = CreateSolidBrush(COL_FG);
+            FillRect(hdc, &midTick, fgBr);
+            DeleteObject(fgBr);
+
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowVividOsd(int level) {
+    (void)level;
+    if (!g_hwndVividOsd) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = VividOsdProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = L"OmalikeVividOsdWnd";
+        RegisterClassExW(&wc);
+        g_hwndVividOsd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"OmalikeVividOsdWnd", L"Vivid Brightness",
+            WS_POPUP, 0, 0, Px(270), Px(64),
+            NULL, NULL, g_hInst, NULL);
+    }
+    if (!g_hwndVividOsd) return;
+    POINT pt = {0, 0};
+    GetCursorPos(&pt);
+    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    RECT wa;
+    if (GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int w = Px(270), h = Px(64);
+    int x = (wa.left + wa.right - w) / 2;
+    int y = wa.bottom - h - Px(42);
+    SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_hwndVividOsd, NULL, FALSE);
+    SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
+}
+
+static void EnsureGlazeWMRunning(void) {
+    int found = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"glazewm.exe") == 0) {
+                    found = 1;
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    if (!found) {
+        const wchar_t* exe = L"C:\\Program Files\\glzr.io\\GlazeWM\\glazewm.exe";
+        if (GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES) {
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si));
+            ZeroMemory(&pi, sizeof(pi));
+            si.cb = sizeof(si);
+            wchar_t cmd[MAX_PATH + 4];
+            wsprintfW(cmd, L"\"%s\"", exe);
+            if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL,
+                               L"C:\\Program Files\\glzr.io\\GlazeWM", &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+}
+
+static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && lParam) {
+        KBDLLHOOKSTRUCT* kb = (KBDLLHOOKSTRUCT*)lParam;
+        if (!(kb->flags & LLKHF_INJECTED)) {
+            DWORD vk = kb->vkCode;
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                int winHeld = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                              ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+                int ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                int altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                if (vk >= '0' && vk <= '9') {
+                    if (winHeld && !ctrlHeld && !altHeld) {
+                        int wsNum = (vk == '0') ? 10 : (int)(vk - '0');
+                        int shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                        g_winNumFired = 1;
+                        if (g_hwndBar) {
+                            PostMessageW(g_hwndBar, WM_APP_WIN_NUM, (WPARAM)wsNum, (LPARAM)shiftHeld);
+                        }
+                        return 1;
+                    }
+                } else if (winHeld && altHeld && !ctrlHeld && (vk == VK_UP || vk == VK_DOWN)) {
+                    g_winNumFired = 1;
+                    if (g_hwndBar) {
+                        PostMessageW(g_hwndBar, WM_APP_VIVID_STEP, (WPARAM)(vk == VK_UP ? 1 : -1), 0);
+                    }
+                    return 1;
+                }
+            } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+                if ((vk == VK_LWIN || vk == VK_RWIN) && g_winNumFired) {
+                    g_winNumFired = 0;
+                    INPUT inp[2];
+                    ZeroMemory(inp, sizeof(inp));
+                    inp[0].type = INPUT_KEYBOARD;
+                    inp[0].ki.wVk = 0xFF;
+                    inp[1].type = INPUT_KEYBOARD;
+                    inp[1].ki.wVk = 0xFF;
+                    inp[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(2, inp, sizeof(INPUT));
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_kbHook, nCode, wParam, lParam);
+}
+
 static void AdjustBrightness(int delta) {
+    if (delta > 0 && g_lastHwBright >= 100) {
+        ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+        return;
+    }
+    if (delta < 0 && g_brightBoostLvl > 0) {
+        ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
+        return;
+    }
     wchar_t args[256];
     wsprintfW(args,
         L"-NoProfile -Command \"$m=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness;"
@@ -3143,7 +3435,9 @@ static void SetAppBarPos(HWND hwnd) {
     SHAppBarMessage(ABM_QUERYPOS, &abd);
     abd.rc.bottom = abd.rc.top + g_barHeight;
     SHAppBarMessage(ABM_SETPOS, &abd);
-    SetWindowPos(hwnd, NULL, abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left, g_barHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, g_barFullscreen ? HWND_BOTTOM : HWND_TOPMOST,
+                 abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left, g_barHeight,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
     WsSendText("command wm-redraw");
     TrimWorkingSet();
 }
@@ -4445,15 +4739,37 @@ static void SyncSecondaryBars(void) {
     }
 }
 
+static int g_scratchPinned = 0;
+static RECT g_rcScratchPin = {0};
+static WNDPROC g_origScratchEditProc = NULL;
+
+static LRESULT CALLBACK ScratchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_DROPFILES) {
+        return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    }
+    return CallWindowProcW(g_origScratchEditProc, hwnd, msg, wp, lp);
+}
+
+static void AllowElevatedFileDrop(HWND hwnd) {
+    ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, NULL);
+    ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, NULL); // WM_COPYGLOBALDATA
+    DragAcceptFiles(hwnd, TRUE);
+}
+
 static LRESULT CALLBACK ScratchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
-            DragAcceptFiles(hwnd, TRUE);
+            AllowElevatedFileDrop(hwnd);
             g_hwndScratchEdit = CreateWindowExW(
                 0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                 Px(10), Px(28), Px(320), Px(220),
                 hwnd, (HMENU)ID_SCRATCH_EDIT, g_hInst, NULL);
+            if (g_hwndScratchEdit) {
+                AllowElevatedFileDrop(g_hwndScratchEdit);
+                g_origScratchEditProc = (WNDPROC)SetWindowLongPtrW(g_hwndScratchEdit, GWLP_WNDPROC, (LONG_PTR)ScratchEditSubclassProc);
+            }
             if (g_fontBar) SendMessageW(g_hwndScratchEdit, WM_SETFONT, (WPARAM)g_fontBar, TRUE);
             wchar_t spath[MAX_PATH];
             wsprintfW(spath, L"%s\\scratchpad.txt", g_configDir);
@@ -4527,6 +4843,14 @@ static LRESULT CALLBACK ScratchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             SetBkColor(hdc, COL_CARD);
             return (LRESULT)g_brCard;
         }
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&g_rcScratchPin, pt)) {
+                g_scratchPinned = !g_scratchPinned;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -4537,13 +4861,25 @@ static LRESULT CALLBACK ScratchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             Rectangle(hdc, 0, 0, rc.right, rc.bottom);
             SelectObject(hdc, oldBr);
             SelectObject(hdc, oldP);
-            RECT hr = { Px(10), Px(6), rc.right - Px(10), Px(24) };
-            DrawTextCell(hdc, g_fontBar, L"SCRATCHPAD  (drop files here)", &hr, COL_ACCENT, DT_LEFT);
+            RECT hr = { Px(10), Px(5), rc.right - Px(86), Px(24) };
+            DrawTextCell(hdc, g_fontBar, L"SCRATCHPAD  (drop files)", &hr, COL_ACCENT, DT_LEFT);
+            // Pin checkbox
+            RECT pinR = { rc.right - Px(78), Px(4), rc.right - Px(8), Px(23) };
+            g_rcScratchPin = pinR;
+            RECT boxR = { pinR.left + Px(2), pinR.top + Px(3), pinR.left + Px(15), pinR.top + Px(16) };
+            FillRoundBox(hdc, &boxR, Px(3), g_scratchPinned ? COL_CYAN : COL_CARD,
+                         g_scratchPinned ? COL_CYAN : COL_BORDER, Px(1));
+            if (g_scratchPinned) {
+                DrawTextCell(hdc, g_fontSub, L"\u2713", &boxR, COL_BG, DT_CENTER);
+            }
+            RECT lblR = { boxR.right + Px(4), pinR.top, pinR.right, pinR.bottom };
+            DrawTextCell(hdc, g_fontSub, L"Keep open", &lblR, g_scratchPinned ? COL_CYAN : COL_MUTED2, DT_LEFT);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_TIMER:
             if (wp == TIMER_SCRATCH_HIDE && g_scratchVisible) {
+                if (g_scratchPinned) return 0;
                 POINT cur; GetCursorPos(&cur);
                 POINT local = cur;
                 ScreenToClient(g_hwndBar, &local);
@@ -4595,6 +4931,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE: {
             RegisterAppBar(hwnd);
             AddClipboardFormatListener(hwnd);
+            g_hBrightNotify = RegisterPowerSettingNotification(hwnd, &GUID_VIDEO_BRIGHTNESS_NOTIFY, DEVICE_NOTIFY_WINDOW_HANDLE);
             g_fgHook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 NULL, TaskbarJumpWinEventProc, 0, 0,
@@ -4618,11 +4955,58 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SyncOpenDisplayCursorState();
                 int mc = GetSystemMetrics(SM_CMONITORS);
                 if (mc != g_lastMonCount) SyncSecondaryBars();
+                if (!g_barFullscreen) {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
                 if (UpdateSystemStats()) InvalidateTopBar();
                 for (int i = 0; i < g_secBarCount; i++) {
-                    if (g_hwndSecBars[i]) InvalidateRect(g_hwndSecBars[i], NULL, FALSE);
+                    if (g_hwndSecBars[i]) {
+                        if (!g_barFullscreen) {
+                            SetWindowPos(g_hwndSecBars[i], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                        InvalidateRect(g_hwndSecBars[i], NULL, FALSE);
+                    }
                 }
             } else if (wp == TIMER_HOTBAR) {
+                // Native elevated focus-follows-cursor (only when cursor actually moves, never steals from popups/menus)
+                {
+                    static POINT s_lastHoverPt = { -99999, -99999 };
+                    static HWND s_lastHoverHwnd = NULL;
+                    POINT hPt;
+                    int anyBtn = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                                 ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                    if (!anyBtn && !g_ctrlVisible && !g_expVisible && !g_scratchVisible &&
+                        GetCursorPos(&hPt) && (hPt.x != s_lastHoverPt.x || hPt.y != s_lastHoverPt.y)) {
+                        s_lastHoverPt = hPt;
+                        if (!IsPointInTaskbar(hPt)) {
+                            HWND hUnder = WindowFromPoint(hPt);
+                            HWND hRoot = hUnder ? GetAncestor(hUnder, GA_ROOT) : NULL;
+                            if (hRoot && hRoot != s_lastHoverHwnd && hRoot != GetForegroundWindow() &&
+                                IsWindowVisible(hRoot) && !IsIconic(hRoot)) {
+                                DWORD pid = 0;
+                                GetWindowThreadProcessId(hRoot, &pid);
+                                if (pid != 0 && pid != GetCurrentProcessId()) {
+                                    LONG ex = GetWindowLongW(hRoot, GWL_EXSTYLE);
+                                    wchar_t cls[64] = {0};
+                                    GetClassNameW(hRoot, cls, 64);
+                                    int skip = ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) ||
+                                               wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                                               wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                                               wcscmp(cls, L"Progman") == 0 ||
+                                               wcscmp(cls, L"WorkerW") == 0 ||
+                                               wcscmp(cls, L"#32768") == 0 ||
+                                               wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0;
+                                    if (!skip) {
+                                        s_lastHoverHwnd = hRoot;
+                                        ForceForegroundWindow(hRoot);
+                                    }
+                                }
+                            } else if (hRoot) {
+                                s_lastHoverHwnd = hRoot;
+                            }
+                        }
+                    }
+                }
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
                 if (g_toolAutoPower && (now - g_lastPowerCheck >= 2500)) {
@@ -4839,7 +5223,65 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_BAR_CB:
             if (wp == ABN_POSCHANGED) SetAppBarPos(hwnd);
+            else if (wp == ABN_FULLSCREENAPP) {
+                g_barFullscreen = (lp != 0) ? 1 : 0;
+                SetWindowPos(hwnd, g_barFullscreen ? HWND_BOTTOM : HWND_TOPMOST,
+                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             return 0;
+
+        case WM_POWERBROADCAST:
+            if (wp == PBT_POWERSETTINGCHANGE && lp) {
+                POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)lp;
+                if (IsEqualGUID(&pbs->PowerSetting, &GUID_VIDEO_BRIGHTNESS_NOTIFY) && pbs->DataLength >= sizeof(DWORD)) {
+                    int lvl = (int)(*(DWORD*)pbs->Data);
+                    if (!g_hwBrightInited) {
+                        g_hwBrightInited = 1;
+                        g_lastHwBright = lvl;
+                    } else {
+                        if (lvl >= 100 && g_lastHwBright >= 100) {
+                            // User pressed Brightness Up while already at 100%: step Vivid overdrive!
+                            ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+                        } else if (lvl < 100 && g_brightBoostLvl > 0) {
+                            // User lowered hardware brightness: reset Vivid overdrive smoothly
+                            ApplyGammaBrightBoostLevel(0, 1);
+                        }
+                        g_lastHwBright = lvl;
+                    }
+                }
+            }
+            return TRUE;
+
+        case WM_APP_VIVID_STEP: {
+            int dir = (int)wp;
+            ApplyGammaBrightBoostLevel(g_brightBoostLvl + (dir > 0 ? 1 : -1), 1);
+            return 0;
+        }
+
+        case WM_APP_WIN_NUM: {
+            int wsNum = (int)wp;
+            int moveWin = (int)lp;
+            if (wsNum >= 1 && wsNum <= 10) {
+                char cmd[96];
+                if (moveWin) {
+                    snprintf(cmd, sizeof(cmd), "command move --workspace %d", wsNum);
+                    if (!WsSendText(cmd)) {
+                        wchar_t args[96];
+                        wsprintfW(args, L"command move --workspace %d", wsNum);
+                        LaunchHidden(L"C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe", args);
+                    }
+                }
+                snprintf(cmd, sizeof(cmd), "command focus --workspace %d", wsNum);
+                if (WsSendText(cmd)) {
+                    WsSendText("query workspaces");
+                } else {
+                    wchar_t args[96];
+                    wsprintfW(args, L"command focus --workspace %d", wsNum);
+                    LaunchHidden(L"C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe", args);
+                }
+            }
+            return 0;
+        }
 
         case WM_APP_TRAY:
             if (LOWORD(lp) == WM_LBUTTONUP) {
@@ -4984,6 +5426,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             if (g_fgHook) { UnhookWinEvent(g_fgHook); g_fgHook = NULL; }
             RemoveClipboardFormatListener(hwnd);
+            if (g_hBrightNotify) { UnregisterPowerSettingNotification(g_hBrightNotify); g_hBrightNotify = NULL; }
+            if (g_hwndVividOsd) { DestroyWindow(g_hwndVividOsd); g_hwndVividOsd = NULL; }
             KillTimer(hwnd, TIMER_STATS);
             KillTimer(hwnd, TIMER_HOTBAR);
             KillTimer(hwnd, TIMER_START_WATCH);
@@ -5025,11 +5469,11 @@ enum {
     ACT_TERM_SWITCH, ACT_TABACRITTY, ACT_TABACRITTY_ADMIN,
     ACT_CLIPBOARD, ACT_EMOJI, ACT_OCR, ACT_PIN, ACT_BATTERY,
     ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
-    ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS,
+    ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS, ACT_BRIGHT_BOOST,
     ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
     ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON, ACT_RESTART_ADMIN,
     ACT_LOCK, ACT_SLEEP, ACT_RESTART, ACT_POWEROFF,
-    ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT
+    ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT, ACT_TOOL_NO_TURBO
 };
 
 static const CtrlItem g_pagePower[] = {
@@ -5049,10 +5493,11 @@ static const CtrlItem g_pageFans[] = {
     { L"7", L"ThrottleStop",    L"CPU",    -1, ACT_THROTTLE }
 };
 static const CtrlItem g_pageDisplay[] = {
-    { L"1", L"Brightness & Monitor", L"slider",   -1, ACT_MON_PANEL },
-    { L"2", L"Night Light",          L"toggle",   -1, ACT_NIGHT },
-    { L"3", L"Transparency",         L"toggle",   -1, ACT_TRANSP },
-    { L"4", L"Display Settings",     L"system",   -1, ACT_DISPLAY_SETTINGS }
+    { L"1", L"Brightness & Monitor",     L"slider",   -1, ACT_MON_PANEL },
+    { L"2", L"Night Light",              L"toggle",   -1, ACT_NIGHT },
+    { L"3", L"Transparency",             L"toggle",   -1, ACT_TRANSP },
+    { L"4", L"Display Settings",         L"system",   -1, ACT_DISPLAY_SETTINGS },
+    { L"5", L"Brightness Boost (Gamma)", L"fake HDR", -1, ACT_BRIGHT_BOOST }
 };
 static const CtrlItem g_pageApps[] = {
     { L"1", L"All Apps",            L"expose",        -1, ACT_EXPOSE },
@@ -5075,20 +5520,22 @@ static const CtrlItem g_pageSystem[] = {
     { L"6", L"Power off",        L"now",   -1, ACT_POWEROFF }
 };
 static const CtrlItem g_pageTools[] = {
-    { L"1", L"Terminal Switcher", L"", -1, ACT_TOOL_TERM },
-    { L"2", L"Start Menu Expose", L"", -1, ACT_TOOL_START },
-    { L"3", L"Top-Center Hotbar", L"", -1, ACT_TOOL_HOTBAR },
-    { L"4", L"Auto AC/DC Power",  L"", -1, ACT_TOOL_AUTOPWR },
-    { L"5", L"Bar Extensions",    L"", -1, ACT_TOOL_EXT }
+    { L"1", L"Terminal Switcher",       L"", -1, ACT_TOOL_TERM },
+    { L"2", L"Start Menu Expose",       L"", -1, ACT_TOOL_START },
+    { L"3", L"Top-Center Hotbar",       L"", -1, ACT_TOOL_HOTBAR },
+    { L"4", L"Auto AC/DC Power",        L"", -1, ACT_TOOL_AUTOPWR },
+    { L"5", L"Bar Extensions",          L"", -1, ACT_TOOL_EXT },
+    { L"6", L"Disable Turbo (AC 99%)",  L"", -1, ACT_TOOL_NO_TURBO },
+    { L"7", L"Brightness Boost (Gamma)",L"", -1, ACT_BRIGHT_BOOST }
 };
 
 static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
     { L"1", L"Power",   L"Power & Session",            g_pagePower,   5 },
     { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    7 },
-    { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 4 },
+    { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 5 },
     { L"4", L"Apps",    L"Apps & Tools",               g_pageApps,   10 },
     { L"5", L"System",  L"System & Services",          g_pageSystem,  6 },
-    { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   5 }
+    { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   7 }
 };
 
 static void RefreshControlStatus(void) {
@@ -5112,6 +5559,7 @@ static void RefreshControlStatus(void) {
         else if (IsEqualGUID(pActive, &GUID_HIGH_PERF)) g_ctrlPowerScheme = 2;
         LocalFree(pActive);
     }
+    g_toolNoTurboAc = ReadNoTurboAcState();
 
     // 3. Read TPFanControl.ini only if modified since last read (stack buffer, zero malloc)
     static FILETIME s_iniLastWrite = {0, 0};
@@ -5258,6 +5706,7 @@ static void RunControlAction(int act) {
             break;
         case ACT_MON_PANEL:   RunPsHidden(L"monitor-panel.ps1", L""); break;
         case ACT_DISPLAY_SETTINGS: ShellOpen(L"ms-settings:display", NULL, NULL); break;
+        case ACT_BRIGHT_BOOST: ApplyGammaBrightBoost(!g_brightBoost); break;
         case ACT_FAN_BIOS:    SetFanMode("bios"); break;
         case ACT_FAN_AUTO:    SetFanMode("auto"); break;
         case ACT_FAN_QUIET:   SetFanMode("quiet"); break;
@@ -5299,16 +5748,19 @@ static void RunControlAction(int act) {
             if (g_toolExtensions && g_evExtRefresh) SetEvent(g_evExtRefresh);
             InvalidateTopBar();
             break;
+        case ACT_TOOL_NO_TURBO:
+            ApplyNoTurboAcState(!g_toolNoTurboAc);
+            break;
     }
 }
 
 static void SaveShellState(void);
 
 static int IsStickyCtrlAction(int act) {
-    return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_EXT) ||
+    return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_NO_TURBO) ||
            (act >= ACT_PWR_SAVER && act <= ACT_PWR_HIGH) ||
            (act >= ACT_FAN_BIOS && act <= ACT_FAN_MAX) ||
-           (act == ACT_NIGHT);
+           (act == ACT_NIGHT) || (act == ACT_BRIGHT_BOOST);
 }
 
 static void ExecuteCtrlItem(const CtrlItem* item) {
@@ -5741,6 +6193,12 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
                     FillRoundBox(hdc, &pill, Px(5), on ? COL_SEL : COL_CARD, on ? COL_AMBER : COL_BORDER, Px(1));
                     DrawTextCell(hdc, g_fontSub, on ? L"ON" : L"OFF", &pill, on ? COL_AMBER : COL_MUTED, DT_CENTER);
+                } else if (act == ACT_BRIGHT_BOOST) {
+                    int on = g_brightBoost;
+                    int pw = Px(46);
+                    RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
+                    FillRoundBox(hdc, &pill, Px(5), on ? COL_SEL : COL_CARD, on ? COL_AMBER : COL_BORDER, Px(1));
+                    DrawTextCell(hdc, g_fontSub, on ? L"ON" : L"OFF", &pill, on ? COL_AMBER : COL_MUTED, DT_CENTER);
                 } else if (g_ctrlTab == 5) {
                     int on = 0;
                     switch (act) {
@@ -5749,6 +6207,7 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         case ACT_TOOL_HOTBAR:  on = g_toolHotbar; break;
                         case ACT_TOOL_AUTOPWR: on = g_toolAutoPower; break;
                         case ACT_TOOL_EXT:     on = g_toolExtensions; break;
+                        case ACT_TOOL_NO_TURBO: on = g_toolNoTurboAc; break;
                     }
                     int pw = Px(46);
                     RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
@@ -8625,12 +9084,13 @@ typedef struct {
 static BatTelemetry g_batData;
 static int g_batVisible = 0;
 static int g_batHover = 0;
-static RECT g_bRcClose, g_bRcOpenTp, g_bRcSaver, g_bRcBal, g_bRcPerf, g_bRcDnd;
+static RECT g_bRcClose, g_bRcOpenTp, g_bRcSaver, g_bRcBal, g_bRcPerf, g_bRcDnd, g_bRcNoTurbo, g_bRcBright;
 static RECT g_bRcFanMode[5]; // BIOS, Smart, Quiet, Cool, Max
 static RECT g_bRcFanLvl[8];  // 0..7
 
 enum {
     BHOV_NONE = 0, BHOV_CLOSE, BHOV_TPFAN, BHOV_SAVER, BHOV_BAL, BHOV_PERF, BHOV_DND,
+    BHOV_NOTURBO, BHOV_BRIGHT,
     BHOV_FM0, BHOV_FM1, BHOV_FM2, BHOV_FM3, BHOV_FM4,
     BHOV_FL0, BHOV_FL1, BHOV_FL2, BHOV_FL3, BHOV_FL4, BHOV_FL5, BHOV_FL6, BHOV_FL7
 };
@@ -8951,7 +9411,7 @@ static void PrintBatteryJsonToStdout(void) {
 
 static void PositionBatteryFlyout(void) {
     int w = Px(356);
-    int h = Px(468);
+    int h = Px(518);
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = wa.right - w - Px(12);
@@ -8970,7 +9430,7 @@ static HWND EnsureBatteryWindow(void) {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             L"OmarchyBatteryWnd", L"Battery & ThinkPad Health",
             WS_POPUP,
-            0, 0, Px(356), Px(468),
+            0, 0, Px(356), Px(518),
             NULL, NULL, g_hInst, NULL);
     }
     return g_hwndBat;
@@ -8980,6 +9440,7 @@ static void ShowBatteryFlyout(void) {
     if (g_batVisible) { HideBatteryFlyout(); return; }
     if (!EnsureBatteryWindow()) return;
     CollectBatteryTelemetry(&g_batData);
+    g_toolNoTurboAc = ReadNoTurboAcState();
     g_batHover = BHOV_NONE;
     g_batVisible = 1;
     PositionBatteryFlyout();
@@ -9013,6 +9474,8 @@ static int BatHitTest(int x, int y) {
     if (PtInRect(&g_bRcBal, pt)) return BHOV_BAL;
     if (PtInRect(&g_bRcPerf, pt)) return BHOV_PERF;
     if (PtInRect(&g_bRcDnd, pt)) return BHOV_DND;
+    if (PtInRect(&g_bRcNoTurbo, pt)) return BHOV_NOTURBO;
+    if (PtInRect(&g_bRcBright, pt)) return BHOV_BRIGHT;
     for (int i = 0; i < 5; i++) if (PtInRect(&g_bRcFanMode[i], pt)) return BHOV_FM0 + i;
     for (int i = 0; i < 8; i++) if (PtInRect(&g_bRcFanLvl[i], pt)) return BHOV_FL0 + i;
     return BHOV_NONE;
@@ -9250,6 +9713,24 @@ static void PaintBatteryFlyout(HWND hwnd, HDC hdcOut) {
                      (t->dnd || hov) ? COL_ACCENT : COL_BORDER, Px(1));
         DrawTextCell(hdc, g_fontRowBold, t->dnd ? L"ON" : L"OFF", &btn, t->dnd ? COL_BG : COL_FG, DT_CENTER);
     }
+    curY = c4.bottom + Px(10);
+
+    // --- Card 5: Disable Intel Turbo Boost (AC 99%) ---
+    RECT c5 = { padX, curY, padX + cardW, curY + Px(40) };
+    FillRoundBox(hdc, &c5, Px(8), COL_CARD, COL_BORDER, Px(1));
+    {
+        RECT rLbl = { c5.left + Px(14), c5.top, c5.right - Px(104), c5.bottom };
+        DrawTextCell(hdc, g_fontRowBold, L"Disable Turbo (AC 99%)", &rLbl, COL_FG, DT_LEFT);
+        RECT btn = { c5.right - Px(94), c5.top + Px(8), c5.right - Px(14), c5.bottom - Px(8) };
+        g_bRcNoTurbo = btn;
+        SetRectEmpty(&g_bRcBright);
+        int hovT = (g_batHover == BHOV_NOTURBO);
+        FillRoundBox(hdc, &btn, Px(5),
+                     g_toolNoTurboAc ? COL_CYAN : (hovT ? COL_HOVER : COL_BG),
+                     (g_toolNoTurboAc || hovT) ? COL_CYAN : COL_BORDER, Px(1));
+        DrawTextCell(hdc, g_fontRowBold, g_toolNoTurboAc ? L"ON" : L"OFF",
+                     &btn, g_toolNoTurboAc ? COL_BG : COL_FG, DT_CENTER);
+    }
 
     BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
 }
@@ -9262,6 +9743,7 @@ static LRESULT CALLBACK BatteryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == TIMER_BAT_FLYOUT && g_batVisible) {
                 CollectBatteryTelemetry(&g_batData);
+                g_toolNoTurboAc = ReadNoTurboAcState();
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -9296,6 +9778,13 @@ static LRESULT CALLBACK BatteryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (hov == BHOV_DND) {
                 SetDndStateNative(!GetDndStateNative());
                 CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (hov == BHOV_NOTURBO) {
+                ApplyNoTurboAcState(!g_toolNoTurboAc);
+                CollectBatteryTelemetry(&g_batData);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (hov == BHOV_BRIGHT) {
+                ApplyGammaBrightBoost(!g_brightBoost);
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (hov >= BHOV_FM0 && hov <= BHOV_FM4) {
                 if (hov == BHOV_FM0) SetFanMode("bios");
@@ -10744,10 +11233,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     wc.lpszClassName = L"OmarchyCalWnd";
     RegisterClassExW(&wc);
 
-    // Create TopBar
+    // Create TopBar (WS_EX_TOPMOST so it stays on top of windows)
     int sw = GetSystemMetrics(SM_CXSCREEN);
     g_hwndBar = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
         L"OmarchyTopBarWnd", L"TopBar",
         WS_POPUP | WS_VISIBLE,
         0, 0, sw, g_barHeight,
@@ -10797,6 +11286,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     // on first use so startup avoids loading MSCTF / textinputframework / extra handles.
 
     AddTrayIcon(g_hwndBar);
+    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInst, 0);
 
     // One-shot initial Network / WARP status fetch (exits immediately, 0 idle thread)
     RefreshNetAndWarpAsync();
@@ -10826,6 +11316,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         DispatchMessageW(&msg);
     }
 
+    if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = NULL; }
     InterlockedExchange(&g_running, 0);
     if (g_evStop) SetEvent(g_evStop);
     if (g_evExtRefresh) SetEvent(g_evExtRefresh);
