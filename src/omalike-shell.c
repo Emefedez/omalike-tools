@@ -817,7 +817,7 @@ static void SetHardwareBrightnessPct(int pct) {
         LocalFree(pActive);
     }
     g_lastHwBright = pct;
-    g_hwSetCooldownUntil = GetTickCount() + 260;
+    g_hwSetCooldownUntil = GetTickCount() + 35;
 }
 
 static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
@@ -969,7 +969,7 @@ static void ShowVividOsd(int level) {
     if (GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = (wa.left + wa.right - w) / 2;
-    int y = wa.bottom - h - Px(118); // sits cleanly right above Windows 11's native brightness slider
+    int y = wa.bottom - h - Px(78); // sits just above Windows 11's native brightness slider
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
@@ -977,7 +977,8 @@ static void ShowVividOsd(int level) {
 
 static void HandleHardwareBrightnessChange(int hwNow) {
     DWORD tickNow = GetTickCount();
-    if (tickNow < g_hwSetCooldownUntil) return;
+    if (hwNow == 99 && tickNow < g_hwSetCooldownUntil) return;
+    if (tickNow < g_hwSetCooldownUntil && hwNow == g_lastHwBright) return;
     if (!g_hwBrightInited) {
         g_hwBrightInited = 1;
         g_lastHwBright = hwNow;
