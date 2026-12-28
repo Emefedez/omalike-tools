@@ -600,7 +600,7 @@ static int g_brightBoostLvl = 0; // 0=normal (100%), 1..10 = 110%..200% Vivid ga
 static int g_lastHwBright = 100;
 static int g_hwBrightInited = 0;
 static int g_vividArmed = 0;
-static int g_sawPark99 = 0;
+static DWORD g_lastVividTick = 0;
 static DWORD g_hwSetCooldownUntil = 0;
 static HPOWERNOTIFY g_hBrightNotify = NULL;
 static HWND g_hwndVividOsd = NULL;
@@ -979,42 +979,46 @@ static void ShowVividOsd(int level) {
 static void HandleHardwareBrightnessChange(int hwNow) {
     DWORD tickNow = GetTickCount();
     if (hwNow == 99) {
-        g_sawPark99 = 1;
         g_lastHwBright = 99;
         return;
     }
-    if (tickNow < g_hwSetCooldownUntil && hwNow == g_lastHwBright) return;
     if (!g_hwBrightInited) {
         g_hwBrightInited = 1;
         g_lastHwBright = hwNow;
         if (hwNow >= 100) {
             g_vividArmed = 1;
-            g_sawPark99 = 0;
+            g_lastVividTick = tickNow;
             SetHardwareBrightnessPct(99);
         }
-    } else if (hwNow >= 100) {
+        return;
+    }
+    if (hwNow >= 100) {
         if (!g_vividArmed) {
             g_vividArmed = 1;
-            g_sawPark99 = 0;
+            g_lastVividTick = tickNow;
             SetHardwareBrightnessPct(99);
-        } else if (g_sawPark99) {
-            g_sawPark99 = 0;
+        } else if ((tickNow - g_lastVividTick) >= 120) {
+            g_lastVividTick = tickNow;
             ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+            SetHardwareBrightnessPct(99);
+        } else if (tickNow >= g_hwSetCooldownUntil) {
+            // Duplicate 100% event within debounce window: re-park at 99% so it never deadlocks at 100%
             SetHardwareBrightnessPct(99);
         }
     } else if (hwNow < 99) {
         if (g_brightBoostLvl > 0) {
-            // Immediately restore 99% BEFORE stepping gamma so the backlight never visibly dips
-            g_sawPark99 = 0;
-            SetHardwareBrightnessPct(99);
-            ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
-            g_vividArmed = 1;
+            if ((tickNow - g_lastVividTick) >= 80) {
+                g_lastVividTick = tickNow;
+                SetHardwareBrightnessPct(99);
+                ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
+                g_vividArmed = 1;
+            } else if (tickNow >= g_hwSetCooldownUntil) {
+                SetHardwareBrightnessPct(99);
+            }
         } else {
             int wasArmed = g_vividArmed;
             g_vividArmed = 0;
-            g_sawPark99 = 0;
             if (wasArmed && hwNow == 89) {
-                // Snap 99-10=89 cleanly back to 90 so Fn+F6 reaches 100 in 1 tap (no extra 99->100 tap)
                 SetHardwareBrightnessPct(90);
             } else {
                 g_lastHwBright = hwNow;
