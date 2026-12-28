@@ -1001,8 +1001,14 @@ static void HandleHardwareBrightnessChange(int hwNow) {
             ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
             g_vividArmed = 1;
         } else {
+            int wasArmed = g_vividArmed;
             g_vividArmed = 0;
-            g_lastHwBright = hwNow;
+            if (wasArmed && hwNow == 89) {
+                // Snap 99-10=89 cleanly back to 90 so Fn+F6 reaches 100 in 1 tap (no extra 99->100 tap)
+                SetHardwareBrightnessPct(90);
+            } else {
+                g_lastHwBright = hwNow;
+            }
         }
     } else {
         g_lastHwBright = hwNow;
