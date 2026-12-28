@@ -93,6 +93,7 @@ static const GUID GUID_BALANCED        = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0
 static const GUID GUID_SAVER           = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
 static const GUID GUID_SUB_PROCESSOR   = { 0x54533251, 0x82be, 0x4824, { 0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00 } };
 static const GUID GUID_PROCTHROTTLEMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
+static const GUID GUID_SUB_VIDEO = { 0x7516b95f, 0xf776, 0x4464, { 0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99 } };
 static const GUID GUID_VIDEO_BRIGHTNESS_NOTIFY = { 0xaded5e82, 0xb909, 0x4619, { 0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb } };
 
 // Named sync objects (backwards compatible with existing scripts)
@@ -595,9 +596,11 @@ static int g_toolAutoPower = 1;
 static int g_toolExtensions = 1;
 static int g_toolNoTurboAc = 0;
 static int g_brightBoost = 0;
-static int g_brightBoostLvl = 0; // 0=normal (100%), 1..5 = 120%..200% Vivid gamma overdrive
+static int g_brightBoostLvl = 0; // 0=normal (100%), 1..10 = 110%..200% Vivid gamma overdrive (10% steps)
 static int g_lastHwBright = 100;
 static int g_hwBrightInited = 0;
+static int g_vividArmed = 0;
+static DWORD g_hwSetCooldownUntil = 0;
 static HPOWERNOTIFY g_hBrightNotify = NULL;
 static HWND g_hwndVividOsd = NULL;
 static HHOOK g_kbHook = NULL;
@@ -801,17 +804,34 @@ static int GetHardwareBrightnessPct(void) {
     return pct;
 }
 
+static void SetHardwareBrightnessPct(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    GUID* pActive = NULL;
+    if (PowerGetActiveScheme(NULL, &pActive) == ERROR_SUCCESS && pActive) {
+        SYSTEM_POWER_STATUS sps;
+        int onBat = (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0);
+        if (onBat) PowerWriteDCValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
+        else       PowerWriteACValueIndex(NULL, pActive, &GUID_SUB_VIDEO, &GUID_VIDEO_BRIGHTNESS_NOTIFY, (DWORD)pct);
+        PowerSetActiveScheme(NULL, pActive);
+        LocalFree(pActive);
+    }
+    g_lastHwBright = pct;
+    g_hwSetCooldownUntil = GetTickCount() + 260;
+}
+
 static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
     if (level < 0) level = 0;
-    if (level > 5) level = 5;
-    static const double kGammas[6] = { 1.00, 1.12, 1.22, 1.32, 1.44, 1.56 };
-    static const double kLifts[6]  = { 1.00, 1.02, 1.04, 1.05, 1.06, 1.08 };
+    if (level > 10) level = 10;
+    double t = (double)level / 10.0;
+    double gamma = 1.0 + 0.56 * t;
+    double lift  = 1.0 + 0.08 * t;
     WORD ramp[3][256];
     for (int i = 0; i < 256; i++) {
         double v;
         if (level > 0) {
             double x = (double)i / 255.0;
-            double y = pow(x, 1.0 / kGammas[level]) * kLifts[level];
+            double y = pow(x, 1.0 / gamma) * lift;
             if (y > 1.0) y = 1.0;
             v = y * 65535.0;
         } else {
@@ -852,7 +872,13 @@ static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
 }
 
 static void ApplyGammaBrightBoost(int enable) {
-    ApplyGammaBrightBoostLevel(enable ? 4 : 0, 1);
+    if (enable) {
+        g_vividArmed = 1;
+        SetHardwareBrightnessPct(99);
+        ApplyGammaBrightBoostLevel(6, 1); // 160%
+    } else {
+        ApplyGammaBrightBoostLevel(0, 1);
+    }
 }
 
 static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -881,7 +907,7 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DeleteObject(bgBr);
 
             SetBkMode(hdc, TRANSPARENT);
-            int pct = 100 + g_brightBoostLvl * 20;
+            int pct = 100 + g_brightBoostLvl * 10;
             wchar_t titleBuf[48], pctBuf[24];
             lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BRIGHTNESS" : L"\u2600  BRIGHTNESS");
             wsprintfW(pctBuf, L"%d%%", pct);
@@ -909,7 +935,7 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DeleteObject(cyanBr);
 
             if (g_brightBoostLvl > 0) {
-                int extraW = (totalW - halfW) * g_brightBoostLvl / 5;
+                int extraW = (totalW - halfW) * g_brightBoostLvl / 10;
                 RECT ovBar = { barBg.left + halfW, barBg.top, barBg.left + halfW + extraW, barBg.bottom };
                 HBRUSH ambBr = CreateSolidBrush(COL_AMBER);
                 FillRect(hdc, &ovBar, ambBr);
@@ -5032,13 +5058,39 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
-                // Sync real hardware LCD brightness (\\.\LCD): auto-disable Vivid when user lowers backlight below 100%
+                // Vivid Brightness (99%-park integration with OS brightness slider & Fn+F5/Fn+F6)
                 {
-                    int hwNow = GetHardwareBrightnessPct();
-                    if (hwNow < 100 && g_brightBoostLvl > 0) {
-                        ApplyGammaBrightBoostLevel(0, 1);
+                    DWORD tickNow = GetTickCount();
+                    if (tickNow >= g_hwSetCooldownUntil) {
+                        int hwNow = GetHardwareBrightnessPct();
+                        if (!g_hwBrightInited) {
+                            g_hwBrightInited = 1;
+                            g_lastHwBright = hwNow;
+                            if (hwNow >= 100) {
+                                g_vividArmed = 1;
+                                SetHardwareBrightnessPct(99);
+                            }
+                        } else if (hwNow >= 100) {
+                            if (!g_vividArmed) {
+                                g_vividArmed = 1;
+                                SetHardwareBrightnessPct(99);
+                            } else {
+                                ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+                                SetHardwareBrightnessPct(99);
+                            }
+                        } else if (hwNow < 99) {
+                            if (g_brightBoostLvl > 0) {
+                                ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
+                                g_vividArmed = 1;
+                                SetHardwareBrightnessPct(99);
+                            } else {
+                                g_vividArmed = 0;
+                                g_lastHwBright = hwNow;
+                            }
+                        } else {
+                            g_lastHwBright = hwNow;
+                        }
                     }
-                    g_lastHwBright = hwNow;
                 }
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
@@ -5264,25 +5316,6 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_POWERBROADCAST:
-            if (wp == PBT_POWERSETTINGCHANGE && lp) {
-                POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)lp;
-                if (IsEqualGUID(&pbs->PowerSetting, &GUID_VIDEO_BRIGHTNESS_NOTIFY) && pbs->DataLength >= sizeof(DWORD)) {
-                    int lvl = (int)(*(DWORD*)pbs->Data);
-                    if (!g_hwBrightInited) {
-                        g_hwBrightInited = 1;
-                        g_lastHwBright = lvl;
-                    } else {
-                        if (lvl >= 100 && g_lastHwBright >= 100) {
-                            // User pressed Brightness Up while already at 100%: step Vivid overdrive!
-                            ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
-                        } else if (lvl < 100 && g_brightBoostLvl > 0) {
-                            // User lowered hardware brightness: reset Vivid overdrive smoothly
-                            ApplyGammaBrightBoostLevel(0, 1);
-                        }
-                        g_lastHwBright = lvl;
-                    }
-                }
-            }
             return TRUE;
 
         case WM_APP_VIVID_STEP: {
