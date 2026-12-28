@@ -93,7 +93,7 @@ static const GUID GUID_BALANCED        = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0
 static const GUID GUID_SAVER           = { 0xa1841308, 0x3541, 0x4fab, { 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a } };
 static const GUID GUID_SUB_PROCESSOR   = { 0x54533251, 0x82be, 0x4824, { 0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00 } };
 static const GUID GUID_PROCTHROTTLEMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
-static const GUID GUID_VIDEO_BRIGHTNESS_NOTIFY = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static const GUID GUID_VIDEO_BRIGHTNESS_NOTIFY = { 0xaded5e82, 0xb909, 0x4619, { 0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb } };
 
 // Named sync objects (backwards compatible with existing scripts)
 #define MUTEX_NAME         L"Global\\OmarchyShellDaemon"
@@ -778,6 +778,29 @@ static void ApplyNoTurboAcState(int disableTurbo) {
 
 static void ShowVividOsd(int level);
 
+typedef struct {
+    BYTE ucDisplayPolicy;
+    BYTE ucACBrightness;
+    BYTE ucDCBrightness;
+} LCD_DISPLAY_BRIGHTNESS;
+
+static int GetHardwareBrightnessPct(void) {
+    HANDLE h = CreateFileW(L"\\\\.\\LCD", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return g_lastHwBright;
+    LCD_DISPLAY_BRIGHTNESS db;
+    ZeroMemory(&db, sizeof(db));
+    DWORD ret = 0;
+    int pct = g_lastHwBright;
+    if (DeviceIoControl(h, 0x00230498u, NULL, 0, &db, sizeof(db), &ret, NULL)) {
+        SYSTEM_POWER_STATUS sps;
+        int onBat = (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0);
+        pct = onBat ? (int)db.ucDCBrightness : (int)db.ucACBrightness;
+    }
+    CloseHandle(h);
+    return pct;
+}
+
 static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
     if (level < 0) level = 0;
     if (level > 5) level = 5;
@@ -992,7 +1015,7 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                         }
                         return 1;
                     }
-                } else if (winHeld && altHeld && !ctrlHeld && (vk == VK_UP || vk == VK_DOWN)) {
+                } else if (winHeld && ctrlHeld && !altHeld && (vk == VK_UP || vk == VK_DOWN)) {
                     g_winNumFired = 1;
                     if (g_hwndBar) {
                         PostMessageW(g_hwndBar, WM_APP_VIVID_STEP, (WPARAM)(vk == VK_UP ? 1 : -1), 0);
@@ -1018,7 +1041,9 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 }
 
 static void AdjustBrightness(int delta) {
-    if (delta > 0 && g_lastHwBright >= 100) {
+    int hw = GetHardwareBrightnessPct();
+    g_lastHwBright = hw;
+    if (delta > 0 && hw >= 100) {
         ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
         return;
     }
@@ -5007,6 +5032,14 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
+                // Sync real hardware LCD brightness (\\.\LCD): auto-disable Vivid when user lowers backlight below 100%
+                {
+                    int hwNow = GetHardwareBrightnessPct();
+                    if (hwNow < 100 && g_brightBoostLvl > 0) {
+                        ApplyGammaBrightBoostLevel(0, 1);
+                    }
+                    g_lastHwBright = hwNow;
+                }
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
                 if (g_toolAutoPower && (now - g_lastPowerCheck >= 2500)) {
@@ -5254,7 +5287,15 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_VIVID_STEP: {
             int dir = (int)wp;
-            ApplyGammaBrightBoostLevel(g_brightBoostLvl + (dir > 0 ? 1 : -1), 1);
+            int hw = GetHardwareBrightnessPct();
+            g_lastHwBright = hw;
+            if (dir > 0) {
+                if (hw < 100) AdjustBrightness(10);
+                else ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+            } else {
+                if (g_brightBoostLvl > 0) ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
+                else AdjustBrightness(-10);
+            }
             return 0;
         }
 
