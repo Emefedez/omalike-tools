@@ -900,7 +900,7 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             HPEN bPen = CreatePen(PS_SOLID, Px(1), g_brightBoostLvl > 0 ? COL_AMBER : COL_CYAN);
             HBRUSH oldBr = (HBRUSH)SelectObject(hdc, bgBr);
             HPEN oldPen = (HPEN)SelectObject(hdc, bPen);
-            RoundRect(hdc, 0, 0, w, h, Px(12), Px(12));
+            RoundRect(hdc, 0, 0, w, h, Px(10), Px(10));
             SelectObject(hdc, oldPen);
             SelectObject(hdc, oldBr);
             DeleteObject(bPen);
@@ -909,43 +909,32 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SetBkMode(hdc, TRANSPARENT);
             int pct = 100 + g_brightBoostLvl * 10;
             wchar_t titleBuf[48], pctBuf[24];
-            lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BRIGHTNESS" : L"\u2600  BRIGHTNESS");
+            lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BOOST" : L"\u2600  VIVID OFF");
             wsprintfW(pctBuf, L"%d%%", pct);
 
-            HFONT oldF = (HFONT)SelectObject(hdc, g_fontRowBold ? g_fontRowBold : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+            HFONT oldF = (HFONT)SelectObject(hdc, g_fontSub ? g_fontSub : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
             SetTextColor(hdc, g_brightBoostLvl > 0 ? COL_AMBER : COL_CYAN);
-            RECT rT = { Px(14), Px(10), w - Px(68), Px(30) };
+            RECT rT = { Px(12), Px(6), w - Px(58), Px(22) };
             DrawTextW(hdc, titleBuf, -1, &rT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             SetTextColor(hdc, COL_FG);
-            RECT rP = { w - Px(68), Px(10), w - Px(14), Px(30) };
+            RECT rP = { w - Px(58), Px(6), w - Px(12), Px(22) };
             DrawTextW(hdc, pctBuf, -1, &rP, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             SelectObject(hdc, oldF);
 
-            // Two-zone bar: left half = 0..100% hardware (cyan), right half = 100..200% Vivid (amber)
-            RECT barBg = { Px(14), Px(38), w - Px(14), Px(48) };
+            // Extra 100% -> 200% bar only
+            RECT barBg = { Px(12), Px(28), w - Px(12), Px(36) };
             HBRUSH trackBr = CreateSolidBrush(COL_CARD);
             FillRect(hdc, &barBg, trackBr);
             DeleteObject(trackBr);
 
             int totalW = barBg.right - barBg.left;
-            int halfW = totalW / 2;
-            RECT hwBar = { barBg.left, barBg.top, barBg.left + halfW, barBg.bottom };
-            HBRUSH cyanBr = CreateSolidBrush(COL_CYAN);
-            FillRect(hdc, &hwBar, cyanBr);
-            DeleteObject(cyanBr);
-
             if (g_brightBoostLvl > 0) {
-                int extraW = (totalW - halfW) * g_brightBoostLvl / 10;
-                RECT ovBar = { barBg.left + halfW, barBg.top, barBg.left + halfW + extraW, barBg.bottom };
+                int fillW = totalW * g_brightBoostLvl / 10;
+                RECT ovBar = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
                 HBRUSH ambBr = CreateSolidBrush(COL_AMBER);
                 FillRect(hdc, &ovBar, ambBr);
                 DeleteObject(ambBr);
             }
-            // Divider tick at 100%
-            RECT midTick = { barBg.left + halfW - 1, barBg.top - Px(2), barBg.left + halfW + 1, barBg.bottom + Px(2) };
-            HBRUSH fgBr = CreateSolidBrush(COL_FG);
-            FillRect(hdc, &midTick, fgBr);
-            DeleteObject(fgBr);
 
             EndPaint(hwnd, &ps);
             return 0;
@@ -956,6 +945,7 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 static void ShowVividOsd(int level) {
     (void)level;
+    int w = Px(240), h = Px(46);
     if (!g_hwndVividOsd) {
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
@@ -967,7 +957,7 @@ static void ShowVividOsd(int level) {
         g_hwndVividOsd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             L"OmalikeVividOsdWnd", L"Vivid Brightness",
-            WS_POPUP, 0, 0, Px(270), Px(64),
+            WS_POPUP, 0, 0, w, h,
             NULL, NULL, g_hInst, NULL);
     }
     if (!g_hwndVividOsd) return;
@@ -978,12 +968,44 @@ static void ShowVividOsd(int level) {
     RECT wa;
     if (GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int w = Px(270), h = Px(64);
     int x = (wa.left + wa.right - w) / 2;
-    int y = wa.bottom - h - Px(42);
+    int y = wa.bottom - h - Px(118); // sits cleanly right above Windows 11's native brightness slider
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
+}
+
+static void HandleHardwareBrightnessChange(int hwNow) {
+    DWORD tickNow = GetTickCount();
+    if (tickNow < g_hwSetCooldownUntil) return;
+    if (!g_hwBrightInited) {
+        g_hwBrightInited = 1;
+        g_lastHwBright = hwNow;
+        if (hwNow >= 100) {
+            g_vividArmed = 1;
+            SetHardwareBrightnessPct(99);
+        }
+    } else if (hwNow >= 100) {
+        if (!g_vividArmed) {
+            g_vividArmed = 1;
+            SetHardwareBrightnessPct(99);
+        } else {
+            ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
+            SetHardwareBrightnessPct(99);
+        }
+    } else if (hwNow < 99) {
+        if (g_brightBoostLvl > 0) {
+            // Immediately restore 99% BEFORE stepping gamma so the backlight never visibly dips
+            SetHardwareBrightnessPct(99);
+            ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
+            g_vividArmed = 1;
+        } else {
+            g_vividArmed = 0;
+            g_lastHwBright = hwNow;
+        }
+    } else {
+        g_lastHwBright = hwNow;
+    }
 }
 
 static void EnsureGlazeWMRunning(void) {
@@ -5058,40 +5080,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
-                // Vivid Brightness (99%-park integration with OS brightness slider & Fn+F5/Fn+F6)
-                {
-                    DWORD tickNow = GetTickCount();
-                    if (tickNow >= g_hwSetCooldownUntil) {
-                        int hwNow = GetHardwareBrightnessPct();
-                        if (!g_hwBrightInited) {
-                            g_hwBrightInited = 1;
-                            g_lastHwBright = hwNow;
-                            if (hwNow >= 100) {
-                                g_vividArmed = 1;
-                                SetHardwareBrightnessPct(99);
-                            }
-                        } else if (hwNow >= 100) {
-                            if (!g_vividArmed) {
-                                g_vividArmed = 1;
-                                SetHardwareBrightnessPct(99);
-                            } else {
-                                ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
-                                SetHardwareBrightnessPct(99);
-                            }
-                        } else if (hwNow < 99) {
-                            if (g_brightBoostLvl > 0) {
-                                ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
-                                g_vividArmed = 1;
-                                SetHardwareBrightnessPct(99);
-                            } else {
-                                g_vividArmed = 0;
-                                g_lastHwBright = hwNow;
-                            }
-                        } else {
-                            g_lastHwBright = hwNow;
-                        }
-                    }
-                }
+                // Vivid Brightness fallback poll (WM_POWERBROADCAST handles instant <1ms response)
+                HandleHardwareBrightnessChange(GetHardwareBrightnessPct());
                 // Auto AC / Battery power plan (zero powercfg.exe subprocess!)
                 DWORD now = GetTickCount();
                 if (g_toolAutoPower && (now - g_lastPowerCheck >= 2500)) {
@@ -5316,6 +5306,12 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_POWERBROADCAST:
+            if (wp == PBT_POWERSETTINGCHANGE && lp) {
+                POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)lp;
+                if (IsEqualGUID(&pbs->PowerSetting, &GUID_VIDEO_BRIGHTNESS_NOTIFY) && pbs->DataLength >= sizeof(DWORD)) {
+                    HandleHardwareBrightnessChange((int)(*(DWORD*)pbs->Data));
+                }
+            }
             return TRUE;
 
         case WM_APP_VIVID_STEP: {
