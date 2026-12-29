@@ -1054,6 +1054,46 @@ static int DdcSetBrightnessPct(HMONITOR hMon, DWORD mn, DWORD mx, int pct) {
     return ok;
 }
 
+typedef struct {
+    wchar_t devName[32];
+    int probed;
+    int hasDdc;
+    DWORD ddcMin;
+    DWORD ddcMax;
+} DdcCacheEntry;
+
+static DdcCacheEntry g_ddcCache[8];
+static int g_ddcCacheCount = 0;
+
+static void ResetDdcCache(void) {
+    g_ddcCacheCount = 0;
+}
+
+static int DdcGetCached(HMONITOR hMon, const wchar_t* devName, DWORD* outMin, DWORD* outCur, DWORD* outMax) {
+    for (int i = 0; i < g_ddcCacheCount; i++) {
+        if (_wcsicmp(g_ddcCache[i].devName, devName) == 0) {
+            if (!g_ddcCache[i].hasDdc) return 0;
+            return DdcGetBrightness(hMon, outMin, outCur, outMax);
+        }
+    }
+    DWORD mn = 0, cur = 100, mx = 100;
+    int ok = DdcGetBrightness(hMon, &mn, &cur, &mx);
+    if (g_ddcCacheCount < 8) {
+        DdcCacheEntry* e = &g_ddcCache[g_ddcCacheCount++];
+        lstrcpynW(e->devName, devName, 32);
+        e->probed = 1;
+        e->hasDdc = ok;
+        e->ddcMin = mn;
+        e->ddcMax = mx;
+    }
+    if (ok) {
+        if (outMin) *outMin = mn;
+        if (outCur) *outCur = cur;
+        if (outMax) *outMax = mx;
+    }
+    return ok;
+}
+
 static void LookupDisplayConfigMeta(const wchar_t* gdiName, wchar_t* outFriendly, int friendlyCap, int* outInternal) {
     if (outFriendly && friendlyCap > 0) outFriendly[0] = L'\0';
     if (outInternal) *outInternal = 0;
@@ -1141,7 +1181,7 @@ static BOOL CALLBACK EnumDispMonProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, 
         m->brightPct = (g_brightBoostLvl > 0) ? (100 + g_brightBoostLvl * 10) : hw;
     } else {
         DWORD mn = 0, cur = 100, mx = 100;
-        if (ctx->probeDdc && DdcGetBrightness(hMon, &mn, &cur, &mx)) {
+        if (ctx->probeDdc && DdcGetCached(hMon, m->devName, &mn, &cur, &mx)) {
             m->hasDdc = 1;
             m->ddcMin = mn;
             m->ddcMax = mx;
@@ -1404,15 +1444,16 @@ static void HandleHardwareBrightnessChange(int hwNow) {
         if (tIdx >= 0 && !mons[tIdx].isInternal) {
             int dir = (hwNow > g_lastHwBright || hwNow >= 100) ? 10 : -10;
             int restoreHw = g_lastHwBright;
-            if (restoreHw < 0 || restoreHw > 100) restoreHw = 99;
+            // Keep 1..99% headroom so repeated Fn+F6 (up) and Fn+F5 (down) always trigger WM_POWERBROADCAST
+            if (restoreHw >= 100) restoreHw = 99;
+            else if (restoreHw <= 0) restoreHw = 1;
             // Revert laptop backlight immediately so only the target external monitor changes
             SetHardwareBrightnessPct(restoreHw);
             g_hwSetCooldownUntil = tickNow + 100;
             if ((tickNow - g_lastExtBrightStepTick) >= 55) {
                 g_lastExtBrightStepTick = tickNow;
-                // Probe DDC lazily on the target external monitor before stepping
                 DWORD mn = 0, cur = 100, mx = 100;
-                if (DdcGetBrightness(mons[tIdx].hMon, &mn, &cur, &mx)) {
+                if (DdcGetCached(mons[tIdx].hMon, mons[tIdx].devName, &mn, &cur, &mx)) {
                     mons[tIdx].hasDdc = 1;
                     mons[tIdx].ddcMin = mn;
                     mons[tIdx].ddcMax = mx;
@@ -6513,6 +6554,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DISPLAYCHANGE:
+            ResetDdcCache();
             SetAppBarPos(hwnd);
             SyncSecondaryBars();
             RefreshDisplayPopupIfVisible();
