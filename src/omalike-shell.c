@@ -996,8 +996,8 @@ static int ApplyMonitorGammaBrightness(const wchar_t* devName, int pct) {
             v = (double)i * 257.0 * scale;
         } else if (pct > 100) {
             double t = (double)(pct - 100) / 100.0;
-            double gamma = 1.0 + 0.56 * t;
-            double lift  = 1.0 + 0.08 * t;
+            double gamma = 1.0 + 0.72 * t;
+            double lift  = 1.0 + 0.12 * t;
             double x = (double)i / 255.0;
             double y = pow(x, 1.0 / gamma) * lift;
             if (y > 1.0) y = 1.0;
@@ -1296,7 +1296,8 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             int isOver = (pct > 100);
             wchar_t titleBuf[80], pctBuf[24];
             if (g_osdCustom) {
-                wsprintfW(titleBuf, L"\u2600  %s", g_osdLabel[0] ? g_osdLabel : L"DISPLAY");
+                if (isOver) wsprintfW(titleBuf, L"\u2600  %s \u00B7 VIVID", g_osdLabel[0] ? g_osdLabel : L"DISPLAY");
+                else wsprintfW(titleBuf, L"\u2600  %s", g_osdLabel[0] ? g_osdLabel : L"DISPLAY");
             } else {
                 lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BOOST" : L"\u2600  VIVID OFF");
             }
@@ -1344,8 +1345,8 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 static void ShowOsdOnMonitor(HMONITOR hm) {
-    int w = g_osdCustom ? Px(264) : Px(240);
-    int h = g_osdCustom ? Px(54) : Px(46);
+    int w = Px(248);
+    int h = Px(46);
     if (!g_hwndVividOsd) {
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
@@ -1371,8 +1372,8 @@ static void ShowOsdOnMonitor(HMONITOR hm) {
     if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = (wa.left + wa.right - w) / 2;
-    // External monitor OSD covers Windows 11's native laptop-only slider; Vivid Boost sits above it
-    int y = g_osdCustom ? (wa.bottom - h - Px(12)) : (wa.bottom - h - Px(78));
+    // Always sit above Windows 11's native Shell OSD (which renders in a higher Z-band)
+    int y = wa.bottom - h - Px(78);
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
