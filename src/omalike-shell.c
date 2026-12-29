@@ -53,6 +53,7 @@
 #define WM_APP_WIN_NUM         (WM_APP + 58)
 #define WM_APP_VIVID_STEP      (WM_APP + 59)
 #define WM_APP_SECBAR_CB       (WM_APP + 60)
+#define WM_APP_HEAL_MODS       (WM_APP + 61)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
@@ -1547,7 +1548,7 @@ static void CheckAndHealStuckModifiers(void) {
             // OS thinks modifier is down even though physical keyup was already observed
             ReleaseSingleVk(vk);
             if (vk == VK_LSHIFT || vk == VK_RSHIFT) healedShift = 1;
-        } else if (phys && !anyMouse && (now - g_physModTick[i]) >= 1200) {
+        } else if (phys && !anyMouse && (now - g_physModTick[i]) >= 850) {
             // Physical keyup was dropped (no keyboard auto-repeat for >1.2s and no mouse drag)
             g_physModDown[i] = 0;
             if (osDown) {
@@ -1567,8 +1568,10 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
         if (!(kb->flags & LLKHF_INJECTED)) {
             DWORD vk = kb->vkCode;
             // Track physical modifier key state for automatic stuck-key healing
+            int isModVk = 0;
             for (int mi = 0; mi < 8; mi++) {
                 if (vk == K_MOD_VKS[mi]) {
+                    isModVk = 1;
                     if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
                         g_physModDown[mi] = 1;
                         g_physModTick[mi] = GetTickCount();
@@ -1576,6 +1579,13 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                         g_physModDown[mi] = 0;
                     }
                     break;
+                }
+            }
+            // Instant desync heal before a normal key types in ALL CAPS
+            if (!isModVk && g_toolAutoUnstick && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+                if ((!g_physModDown[0] && (GetAsyncKeyState(VK_LSHIFT) & 0x8000)) ||
+                    (!g_physModDown[1] && (GetAsyncKeyState(VK_RSHIFT) & 0x8000))) {
+                    if (g_hwndBar) PostMessageW(g_hwndBar, WM_APP_HEAL_MODS, 0, 0);
                 }
             }
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
@@ -4778,6 +4788,7 @@ static const ToolsMenuItem g_toolsMenuItems[] = {
 static HWND g_hwndToolsMenu = NULL;
 static int g_tmHover = -1;
 static int g_tmResult = 0;
+static DWORD g_tmOpenTick = 0;
 
 static void ExecuteToolsMenuCmd(int cmd) {
     switch (cmd) {
@@ -4856,6 +4867,16 @@ static void DrawToolsMenuIcon(HDC hdc, int id, int cx, int cy, COLORREF col) {
         case 3009: // Terminal >_
             MoveToEx(hdc, cx - r, cy - 3, NULL); LineTo(hdc, cx - 1, cy); LineTo(hdc, cx - r, cy + 3);
             MoveToEx(hdc, cx + 1, cy + 3, NULL); LineTo(hdc, cx + r, cy + 3);
+            break;
+        case 3011: // Unstick Shift (up-arrow keycap)
+            MoveToEx(hdc, cx, cy - r, NULL);
+            LineTo(hdc, cx - r + 1, cy);
+            LineTo(hdc, cx - 2, cy);
+            LineTo(hdc, cx - 2, cy + r - 1);
+            LineTo(hdc, cx + 2, cy + r - 1);
+            LineTo(hdc, cx + 2, cy);
+            LineTo(hdc, cx + r - 1, cy);
+            LineTo(hdc, cx, cy - r);
             break;
         default: // Sliders / Control
             MoveToEx(hdc, cx - r, cy - 2, NULL); LineTo(hdc, cx + r, cy - 2);
@@ -5032,7 +5053,7 @@ static LRESULT CALLBACK ToolsMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE) DestroyWindow(hwnd);
+            if (LOWORD(wp) == WA_INACTIVE && (GetTickCount() - g_tmOpenTick) >= 150) DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             BackBufFree(&g_bbTools);
@@ -5067,19 +5088,27 @@ static void ShowToolsQuickMenu(HWND owner, const RECT* anchor) {
     } else {
         GetCursorPos(&pt);
     }
+    HMONITOR hm = owner ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
     RECT wa;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     if (pt.x + w > wa.right - Px(6)) pt.x = wa.right - w - Px(6);
     if (pt.x < wa.left + Px(6)) pt.x = wa.left + Px(6);
+    if (pt.y + h > wa.bottom - Px(6)) pt.y = wa.bottom - h - Px(6);
 
     g_tmHover = -1;
     g_tmResult = 0;
+    g_tmOpenTick = GetTickCount();
     g_hwndToolsMenu = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         L"OmarchyToolsMenuWnd", L"Tools",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         pt.x, pt.y, w, h, NULL, NULL, g_hInst, NULL);
     if (!g_hwndToolsMenu) return;
+    ShowWindow(g_hwndToolsMenu, SW_SHOW);
     ForceForegroundWindow(g_hwndToolsMenu);
     SetFocus(g_hwndToolsMenu);
 
@@ -5112,7 +5141,9 @@ static int IsPointInTaskbar(POINT pt) {
 static void CALLBACK TaskbarJumpWinEventProc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
                                              LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
     (void)hHook; (void)idObject; (void)idChild; (void)dwEventThread; (void)dwmsEventTime;
-    if (event != EVENT_SYSTEM_FOREGROUND || !hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+    if (event != EVENT_SYSTEM_FOREGROUND || !hwnd) return;
+    if (g_toolAutoUnstick) CheckAndHealStuckModifiers();
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
     POINT pt;
     if (!GetCursorPos(&pt) || !IsPointInTaskbar(pt)) return;
     DWORD pid = 0;
@@ -6243,7 +6274,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     POINT hPt;
                     int anyBtn = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
                                  ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-                    if (!anyBtn && !g_ctrlVisible && !g_expVisible && !g_scratchVisible && !g_dispVisible &&
+                    if (!anyBtn && !g_ctrlVisible && !g_expVisible && !g_scratchVisible && !g_dispVisible && !g_hwndToolsMenu &&
                         GetCursorPos(&hPt) && (hPt.x != s_lastHoverPt.x || hPt.y != s_lastHoverPt.y)) {
                         s_lastHoverPt = hPt;
                         if (!IsPointInTaskbar(hPt)) {
@@ -6509,6 +6540,10 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return TRUE;
+
+        case WM_APP_HEAL_MODS:
+            CheckAndHealStuckModifiers();
+            return 0;
 
         case WM_APP_VIVID_STEP: {
             int dir = (int)wp;
