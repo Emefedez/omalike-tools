@@ -1437,8 +1437,8 @@ static void HandleHardwareBrightnessChange(int hwNow) {
         return;
     }
 
-    // Ignore our own revert/park echo broadcasts and stale polls during cooldown
-    if (hwNow == g_lastHwBright || tickNow < g_hwSetCooldownUntil) {
+    // Ignore our own revert/park echo broadcasts
+    if (hwNow == g_lastHwBright) {
         return;
     }
 
@@ -1454,10 +1454,7 @@ static void HandleHardwareBrightnessChange(int hwNow) {
             // Keep 1..99% headroom so repeated Fn+F6 (up) and Fn+F5 (down) always trigger WM_POWERBROADCAST
             if (restoreHw >= 100) restoreHw = 99;
             else if (restoreHw <= 0) restoreHw = 1;
-            // Revert laptop backlight immediately so only the target external monitor changes
-            SetHardwareBrightnessPct(restoreHw);
-            g_hwSetCooldownUntil = tickNow + 140;
-            if ((tickNow - g_lastExtBrightStepTick) >= 140) {
+            if ((tickNow - g_lastExtBrightStepTick) >= 120) {
                 g_lastExtBrightStepTick = tickNow;
                 DWORD mn = 0, cur = 100, mx = 100;
                 if (DdcGetCached(mons[tIdx].hMon, mons[tIdx].devName, &mn, &cur, &mx)) {
@@ -1470,7 +1467,11 @@ static void HandleHardwareBrightnessChange(int hwNow) {
                 if (targetPct < 15) targetPct = 15;
                 if (targetPct > 200) targetPct = 200;
                 SetSingleMonitorBrightness(&mons[tIdx], targetPct, 1);
+                SetHardwareBrightnessPct(restoreHw);
                 RefreshDisplayPopupIfVisible();
+            } else if (tickNow >= g_hwSetCooldownUntil) {
+                // Self-healing re-park: duplicate event within 120ms debounce window still restores LCD so it never deadlocks at 100%
+                SetHardwareBrightnessPct(restoreHw);
             }
             return;
         }
