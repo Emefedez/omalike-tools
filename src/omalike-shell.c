@@ -52,6 +52,7 @@
 #define WM_APP_MEDIA_UPDATED   (WM_APP + 57)
 #define WM_APP_WIN_NUM         (WM_APP + 58)
 #define WM_APP_VIVID_STEP      (WM_APP + 59)
+#define WM_APP_SECBAR_CB       (WM_APP + 60)
 
 #define TIMER_STATS            1
 #define TIMER_HOTBAR           2
@@ -126,11 +127,51 @@ static int g_scratchVisible = 0;
 static RECT g_rcOpenDisplay;
 static int g_odRunning = 0;
 static int g_odPrevRunning = 0;
-static HWND g_hwndSecBars[4] = {0};
+
+typedef struct {
+    HWND hwnd;
+    HMONITOR hMon;
+    RECT monRc;
+    int dpi;
+    int barH;
+    HFONT fontBar;
+    int fullscreen;
+} SecBarSlot;
+
+static SecBarSlot g_secBars[4];
 static int g_secBarCount = 0;
 static int g_lastMonCount = 0;
 static HWND g_dragWinHwnd = NULL;
 static HMONITOR g_dragStartMon = NULL;
+
+static int GetMonitorDpiValue(HMONITOR hMon) {
+    typedef HRESULT (WINAPI *FnGetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+    static FnGetDpiForMonitor pGetDpi = NULL;
+    static int inited = 0;
+    if (!inited) {
+        inited = 1;
+        HMODULE hSh = LoadLibraryW(L"shcore.dll");
+        if (hSh) pGetDpi = (FnGetDpiForMonitor)GetProcAddress(hSh, "GetDpiForMonitor");
+    }
+    if (pGetDpi && hMon) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(pGetDpi(hMon, 0, &dx, &dy)) && dx >= 96) {
+            return (int)dx;
+        }
+    }
+    HDC hdc = GetDC(NULL);
+    int d = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(NULL, hdc);
+    return (d >= 96) ? d : 96;
+}
+
+static int BarHeightForDpi(int dpi) {
+    return MulDiv(24, (dpi >= 96) ? dpi : 96, 96);
+}
+
+static int SecPx(int dpi, int v) {
+    return MulDiv(v, (dpi >= 96) ? dpi : 96, 96);
+}
 
 static COLORREF GetWorkspaceColor(const wchar_t* ws) {
     if (!ws || !ws[0]) return COL_ACCENT;
@@ -832,16 +873,128 @@ static void SetHardwareBrightnessPct(int pct) {
     g_hwSetCooldownUntil = GetTickCount() + 35;
 }
 
-static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
-    if (level < 0) level = 0;
-    if (level > 10) level = 10;
-    double t = (double)level / 10.0;
-    double gamma = 1.0 + 0.56 * t;
-    double lift  = 1.0 + 0.08 * t;
+static wchar_t g_osdLabel[64] = L"";
+static int g_osdPct = 100;
+static int g_osdCustom = 0;
+
+// ---------------- Multi-Monitor Info, DDC/CI & Per-Monitor Software Brightness ----------------
+#define MAX_DISP_MONS 6
+
+typedef struct {
+    HMONITOR hMon;
+    wchar_t devName[32];
+    wchar_t friendly[64];
+    RECT monRc;
+    int x, y, w, h;
+    int dpi;
+    int isPrimary;
+    int isInternal;
+    int hasDdc;
+    DWORD ddcMin, ddcMax;
+    int brightPct;
+    RECT cardRect;
+    RECT sliderRect;
+} DispMonInfo;
+
+typedef struct {
+    wchar_t devName[32];
+    int pct;
+} SwBrightEntry;
+
+static SwBrightEntry g_swBright[8];
+static int g_swBrightCount = 0;
+
+typedef struct {
+    HANDLE hPhysicalMonitor;
+    WCHAR szPhysicalMonitorDescription[128];
+} DXVA2_PHYS_MON;
+
+typedef BOOL (WINAPI *FnGetNumPhysMon)(HMONITOR, LPDWORD);
+typedef BOOL (WINAPI *FnGetPhysMons)(HMONITOR, DWORD, DXVA2_PHYS_MON*);
+typedef BOOL (WINAPI *FnDestroyPhysMons)(DWORD, DXVA2_PHYS_MON*);
+typedef BOOL (WINAPI *FnGetMonBright)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+typedef BOOL (WINAPI *FnSetMonBright)(HANDLE, DWORD);
+
+static HMODULE g_hDxva2 = NULL;
+static int g_dxva2Inited = 0;
+static FnGetNumPhysMon   pGetNumPhysMon = NULL;
+static FnGetPhysMons     pGetPhysMons = NULL;
+static FnDestroyPhysMons pDestroyPhysMons = NULL;
+static FnGetMonBright    pGetMonBright = NULL;
+static FnSetMonBright    pSetMonBright = NULL;
+
+static void InitDxva2(void) {
+    if (g_dxva2Inited) return;
+    g_dxva2Inited = 1;
+    g_hDxva2 = LoadLibraryW(L"dxva2.dll");
+    if (g_hDxva2) {
+        pGetNumPhysMon   = (FnGetNumPhysMon)GetProcAddress(g_hDxva2, "GetNumberOfPhysicalMonitorsFromHMONITOR");
+        pGetPhysMons     = (FnGetPhysMons)GetProcAddress(g_hDxva2, "GetPhysicalMonitorsFromHMONITOR");
+        pDestroyPhysMons = (FnDestroyPhysMons)GetProcAddress(g_hDxva2, "DestroyPhysicalMonitors");
+        pGetMonBright    = (FnGetMonBright)GetProcAddress(g_hDxva2, "GetMonitorBrightness");
+        pSetMonBright    = (FnSetMonBright)GetProcAddress(g_hDxva2, "SetMonitorBrightness");
+    }
+}
+
+static int GetSwBrightPct(const wchar_t* devName) {
+    for (int i = 0; i < g_swBrightCount; i++) {
+        if (_wcsicmp(g_swBright[i].devName, devName) == 0) return g_swBright[i].pct;
+    }
+    HKEY hk = NULL;
+    int pct = 100;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\OmarchyShell\\MonitorBrightness", 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
+        DWORD val = 100, sz = sizeof(val), type = 0;
+        if (RegQueryValueExW(hk, devName, NULL, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD) {
+            if ((int)val >= 15 && (int)val <= 200) pct = (int)val;
+        }
+        RegCloseKey(hk);
+    }
+    if (g_swBrightCount < 8) {
+        lstrcpynW(g_swBright[g_swBrightCount].devName, devName, 32);
+        g_swBright[g_swBrightCount].pct = pct;
+        g_swBrightCount++;
+    }
+    return pct;
+}
+
+static void SaveSwBrightPct(const wchar_t* devName, int pct) {
+    if (pct < 15) pct = 15;
+    if (pct > 200) pct = 200;
+    int found = 0;
+    for (int i = 0; i < g_swBrightCount; i++) {
+        if (_wcsicmp(g_swBright[i].devName, devName) == 0) {
+            g_swBright[i].pct = pct;
+            found = 1;
+            break;
+        }
+    }
+    if (!found && g_swBrightCount < 8) {
+        lstrcpynW(g_swBright[g_swBrightCount].devName, devName, 32);
+        g_swBright[g_swBrightCount].pct = pct;
+        g_swBrightCount++;
+    }
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\OmarchyShell\\MonitorBrightness", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD v = (DWORD)pct;
+        RegSetValueExW(hk, devName, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+        RegCloseKey(hk);
+    }
+}
+
+static int ApplyMonitorGammaBrightness(const wchar_t* devName, int pct) {
+    if (!devName || !devName[0]) return 0;
+    if (pct < 15) pct = 15;
+    if (pct > 200) pct = 200;
     WORD ramp[3][256];
     for (int i = 0; i < 256; i++) {
         double v;
-        if (level > 0) {
+        if (pct < 100) {
+            double scale = (double)pct / 100.0;
+            v = (double)i * 257.0 * scale;
+        } else if (pct > 100) {
+            double t = (double)(pct - 100) / 100.0;
+            double gamma = 1.0 + 0.56 * t;
+            double lift  = 1.0 + 0.08 * t;
             double x = (double)i / 255.0;
             double y = pow(x, 1.0 / gamma) * lift;
             if (y > 1.0) y = 1.0;
@@ -856,25 +1009,202 @@ static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
         ramp[1][i] = w;
         ramp[2][i] = w;
     }
-    int applied = 0;
-    DISPLAY_DEVICEW dd;
-    ZeroMemory(&dd, sizeof(dd));
-    dd.cb = sizeof(dd);
-    for (DWORD idx = 0; EnumDisplayDevicesW(NULL, idx, &dd, 0); idx++) {
-        if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
-        HDC hdc = CreateDCW(L"DISPLAY", dd.DeviceName, NULL, NULL);
-        if (hdc) {
-            if (SetDeviceGammaRamp(hdc, ramp)) applied = 1;
-            DeleteDC(hdc);
+    int ok = 0;
+    HDC hdc = CreateDCW(L"DISPLAY", devName, NULL, NULL);
+    if (hdc) {
+        ok = SetDeviceGammaRamp(hdc, ramp) ? 1 : 0;
+        DeleteDC(hdc);
+    }
+    return ok;
+}
+
+static int DdcGetBrightness(HMONITOR hMon, DWORD* outMin, DWORD* outCur, DWORD* outMax) {
+    InitDxva2();
+    if (!pGetNumPhysMon || !pGetPhysMons || !pDestroyPhysMons || !pGetMonBright) return 0;
+    DWORD count = 0;
+    if (!pGetNumPhysMon(hMon, &count) || count == 0 || count > 4) return 0;
+    DXVA2_PHYS_MON mons[4];
+    if (!pGetPhysMons(hMon, count, mons)) return 0;
+    DWORD mn = 0, cur = 0, mx = 100;
+    int ok = pGetMonBright(mons[0].hPhysicalMonitor, &mn, &cur, &mx) ? 1 : 0;
+    pDestroyPhysMons(count, mons);
+    if (ok && mx > mn) {
+        if (outMin) *outMin = mn;
+        if (outCur) *outCur = cur;
+        if (outMax) *outMax = mx;
+        return 1;
+    }
+    return 0;
+}
+
+static int DdcSetBrightnessPct(HMONITOR hMon, DWORD mn, DWORD mx, int pct) {
+    InitDxva2();
+    if (!pGetNumPhysMon || !pGetPhysMons || !pDestroyPhysMons || !pSetMonBright) return 0;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    DWORD count = 0;
+    if (!pGetNumPhysMon(hMon, &count) || count == 0 || count > 4) return 0;
+    DXVA2_PHYS_MON mons[4];
+    if (!pGetPhysMons(hMon, count, mons)) return 0;
+    DWORD val = mn + (DWORD)(((mx - mn) * (DWORD)pct + 50) / 100);
+    int ok = pSetMonBright(mons[0].hPhysicalMonitor, val) ? 1 : 0;
+    pDestroyPhysMons(count, mons);
+    return ok;
+}
+
+static void LookupDisplayConfigMeta(const wchar_t* gdiName, wchar_t* outFriendly, int friendlyCap, int* outInternal) {
+    if (outFriendly && friendlyCap > 0) outFriendly[0] = L'\0';
+    if (outInternal) *outInternal = 0;
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0)
+        return;
+    DISPLAYCONFIG_PATH_INFO* paths = (DISPLAYCONFIG_PATH_INFO*)malloc(sizeof(DISPLAYCONFIG_PATH_INFO) * pathCount);
+    DISPLAYCONFIG_MODE_INFO* modes = (DISPLAYCONFIG_MODE_INFO*)malloc(sizeof(DISPLAYCONFIG_MODE_INFO) * modeCount);
+    if (!paths || !modes) {
+        free(paths); free(modes);
+        return;
+    }
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths, &modeCount, modes, NULL) == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < pathCount; i++) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName;
+            ZeroMemory(&srcName, sizeof(srcName));
+            srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            srcName.header.size = sizeof(srcName);
+            srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+            srcName.header.id = paths[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS &&
+                _wcsicmp(srcName.viewGdiDeviceName, gdiName) == 0) {
+                DISPLAYCONFIG_TARGET_DEVICE_NAME tgtName;
+                ZeroMemory(&tgtName, sizeof(tgtName));
+                tgtName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                tgtName.header.size = sizeof(tgtName);
+                tgtName.header.adapterId = paths[i].targetInfo.adapterId;
+                tgtName.header.id = paths[i].targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&tgtName.header) == ERROR_SUCCESS) {
+                    if (outFriendly && friendlyCap > 0 && tgtName.monitorFriendlyDeviceName[0]) {
+                        lstrcpynW(outFriendly, tgtName.monitorFriendlyDeviceName, friendlyCap);
+                    }
+                    if (outInternal) {
+                        DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech = tgtName.outputTechnology;
+                        *outInternal = (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+                                        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+                                        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS) ? 1 : 0;
+                    }
+                }
+                break;
+            }
         }
-        ZeroMemory(&dd, sizeof(dd));
-        dd.cb = sizeof(dd);
+    }
+    free(paths);
+    free(modes);
+}
+
+typedef struct {
+    DispMonInfo* list;
+    int count;
+    int maxCount;
+    int probeDdc;
+} EnumDispCtx;
+
+static BOOL CALLBACK EnumDispMonProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, LPARAM dwData) {
+    (void)hdcMon; (void)lprcMon;
+    EnumDispCtx* ctx = (EnumDispCtx*)dwData;
+    if (!ctx || ctx->count >= ctx->maxCount) return FALSE;
+    MONITORINFOEXW mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, (MONITORINFO*)&mi)) return TRUE;
+
+    DispMonInfo* m = &ctx->list[ctx->count++];
+    ZeroMemory(m, sizeof(*m));
+    m->hMon = hMon;
+    lstrcpynW(m->devName, mi.szDevice, 32);
+    m->monRc = mi.rcMonitor;
+    m->x = mi.rcMonitor.left;
+    m->y = mi.rcMonitor.top;
+    m->w = mi.rcMonitor.right - mi.rcMonitor.left;
+    m->h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    m->dpi = GetMonitorDpiValue(hMon);
+    m->isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
+
+    LookupDisplayConfigMeta(m->devName, m->friendly, 64, &m->isInternal);
+    if (!m->friendly[0]) {
+        if (m->isInternal) lstrcpyW(m->friendly, L"Laptop Display");
+        else wsprintfW(m->friendly, L"Display %d", ctx->count);
+    }
+
+    if (m->isInternal) {
+        int hw = GetHardwareBrightnessPct();
+        m->brightPct = (g_brightBoostLvl > 0) ? (100 + g_brightBoostLvl * 10) : hw;
+    } else {
+        DWORD mn = 0, cur = 100, mx = 100;
+        if (ctx->probeDdc && DdcGetBrightness(hMon, &mn, &cur, &mx)) {
+            m->hasDdc = 1;
+            m->ddcMin = mn;
+            m->ddcMax = mx;
+            m->brightPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+        } else {
+            m->hasDdc = 0;
+            m->brightPct = GetSwBrightPct(m->devName);
+        }
+    }
+    return TRUE;
+}
+
+static int QueryDispMonitors(DispMonInfo* outList, int maxCount, int probeDdc) {
+    EnumDispCtx ctx;
+    ctx.list = outList;
+    ctx.count = 0;
+    ctx.maxCount = maxCount;
+    ctx.probeDdc = probeDdc;
+    EnumDisplayMonitors(NULL, NULL, EnumDispMonProc, (LPARAM)&ctx);
+    return ctx.count;
+}
+
+static int FindInternalDisplayDevice(wchar_t* outDev, int cap) {
+    DispMonInfo mons[MAX_DISP_MONS];
+    int n = QueryDispMonitors(mons, MAX_DISP_MONS, 0);
+    for (int i = 0; i < n; i++) {
+        if (mons[i].isInternal) {
+            if (outDev && cap > 0) lstrcpynW(outDev, mons[i].devName, cap);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void RestoreSavedExternalBrightness(void) {
+    DispMonInfo mons[MAX_DISP_MONS];
+    int n = QueryDispMonitors(mons, MAX_DISP_MONS, 0);
+    for (int i = 0; i < n; i++) {
+        if (!mons[i].isInternal) {
+            int pct = GetSwBrightPct(mons[i].devName);
+            if (pct != 100) ApplyMonitorGammaBrightness(mons[i].devName, pct);
+        }
+    }
+}
+
+static void ShowMonitorBrightOsd(const wchar_t* label, int pct, HMONITOR hMon);
+
+static void ApplyGammaBrightBoostLevel(int level, int showOsd) {
+    if (level < 0) level = 0;
+    if (level > 10) level = 10;
+    int pct = 100 + level * 10;
+    wchar_t intDev[32] = L"";
+    int applied = 0;
+    if (FindInternalDisplayDevice(intDev, 32)) {
+        applied = ApplyMonitorGammaBrightness(intDev, pct);
     }
     if (!applied) {
-        HDC hdc = GetDC(NULL);
-        if (hdc) {
-            SetDeviceGammaRamp(hdc, ramp);
-            ReleaseDC(NULL, hdc);
+        DISPLAY_DEVICEW dd;
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+        for (DWORD idx = 0; EnumDisplayDevicesW(NULL, idx, &dd, 0); idx++) {
+            if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+            if (ApplyMonitorGammaBrightness(dd.DeviceName, pct)) applied = 1;
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
         }
     }
     g_brightBoostLvl = level;
@@ -919,29 +1249,44 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DeleteObject(bgBr);
 
             SetBkMode(hdc, TRANSPARENT);
-            int pct = 100 + g_brightBoostLvl * 10;
-            wchar_t titleBuf[48], pctBuf[24];
-            lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BOOST" : L"\u2600  VIVID OFF");
+            int pct = g_osdCustom ? g_osdPct : (100 + g_brightBoostLvl * 10);
+            int isOver = (pct > 100);
+            wchar_t titleBuf[80], pctBuf[24];
+            if (g_osdCustom) {
+                wsprintfW(titleBuf, L"\u2600  %s", g_osdLabel[0] ? g_osdLabel : L"DISPLAY");
+            } else {
+                lstrcpyW(titleBuf, g_brightBoostLvl > 0 ? L"\u2600  VIVID BOOST" : L"\u2600  VIVID OFF");
+            }
             wsprintfW(pctBuf, L"%d%%", pct);
 
             HFONT oldF = (HFONT)SelectObject(hdc, g_fontSub ? g_fontSub : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
-            SetTextColor(hdc, g_brightBoostLvl > 0 ? COL_AMBER : COL_CYAN);
+            SetTextColor(hdc, isOver ? COL_AMBER : COL_CYAN);
             RECT rT = { Px(12), Px(6), w - Px(58), Px(22) };
-            DrawTextW(hdc, titleBuf, -1, &rT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(hdc, titleBuf, -1, &rT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             SetTextColor(hdc, COL_FG);
             RECT rP = { w - Px(58), Px(6), w - Px(12), Px(22) };
             DrawTextW(hdc, pctBuf, -1, &rP, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             SelectObject(hdc, oldF);
 
-            // Extra 100% -> 200% bar only
             RECT barBg = { Px(12), Px(28), w - Px(12), Px(36) };
             HBRUSH trackBr = CreateSolidBrush(COL_CARD);
             FillRect(hdc, &barBg, trackBr);
             DeleteObject(trackBr);
 
             int totalW = barBg.right - barBg.left;
-            if (g_brightBoostLvl > 0) {
-                int fillW = totalW * g_brightBoostLvl / 10;
+            if (g_osdCustom && !isOver) {
+                int clamped = (pct < 0) ? 0 : (pct > 100 ? 100 : pct);
+                int fillW = totalW * clamped / 100;
+                if (fillW > 0) {
+                    RECT ovBar = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
+                    HBRUSH cyBr = CreateSolidBrush(COL_CYAN);
+                    FillRect(hdc, &ovBar, cyBr);
+                    DeleteObject(cyBr);
+                }
+            } else if (isOver) {
+                int lvl = (pct - 100) / 10;
+                if (lvl > 10) lvl = 10;
+                int fillW = totalW * lvl / 10;
                 RECT ovBar = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
                 HBRUSH ambBr = CreateSolidBrush(COL_AMBER);
                 FillRect(hdc, &ovBar, ambBr);
@@ -955,8 +1300,7 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void ShowVividOsd(int level) {
-    (void)level;
+static void ShowOsdOnMonitor(HMONITOR hm) {
     int w = Px(240), h = Px(46);
     if (!g_hwndVividOsd) {
         WNDCLASSEXW wc;
@@ -973,18 +1317,33 @@ static void ShowVividOsd(int level) {
             NULL, NULL, g_hInst, NULL);
     }
     if (!g_hwndVividOsd) return;
-    POINT pt = {0, 0};
-    GetCursorPos(&pt);
-    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) {
+        POINT pt = {0, 0};
+        GetCursorPos(&pt);
+        hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
     MONITORINFO mi; mi.cbSize = sizeof(mi);
     RECT wa;
-    if (GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
+    if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = (wa.left + wa.right - w) / 2;
-    int y = wa.bottom - h - Px(78); // sits just above Windows 11's native brightness slider
+    int y = wa.bottom - h - Px(78);
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
+}
+
+static void ShowVividOsd(int level) {
+    (void)level;
+    g_osdCustom = 0;
+    ShowOsdOnMonitor(NULL);
+}
+
+static void ShowMonitorBrightOsd(const wchar_t* label, int pct, HMONITOR hMon) {
+    g_osdCustom = 1;
+    g_osdPct = pct;
+    lstrcpynW(g_osdLabel, label ? label : L"Display", 64);
+    ShowOsdOnMonitor(hMon);
 }
 
 static void HandleHardwareBrightnessChange(int hwNow) {
@@ -1118,25 +1477,94 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
     return CallNextHookEx(g_kbHook, nCode, wParam, lParam);
 }
 
+static void SetSingleMonitorBrightness(DispMonInfo* m, int pct, int showOsd) {
+    if (!m) return;
+    if (m->isInternal) {
+        if (pct < 5) pct = 5;
+        if (pct > 200) pct = 200;
+        if (pct <= 100) {
+            if (g_brightBoostLvl > 0) ApplyGammaBrightBoostLevel(0, 0);
+            SetHardwareBrightnessPct(pct);
+            g_vividArmed = (pct >= 99) ? 1 : 0;
+        } else {
+            g_vividArmed = 1;
+            SetHardwareBrightnessPct(99);
+            int lvl = (pct - 100 + 5) / 10;
+            if (lvl < 1) lvl = 1;
+            if (lvl > 10) lvl = 10;
+            ApplyGammaBrightBoostLevel(lvl, 0);
+            pct = 100 + lvl * 10;
+        }
+        m->brightPct = pct;
+        if (showOsd) ShowMonitorBrightOsd(m->friendly, pct, m->hMon);
+    } else {
+        if (pct < 15) pct = 15;
+        if (pct > 200) pct = 200;
+        if (m->hasDdc && pct <= 100) {
+            DdcSetBrightnessPct(m->hMon, m->ddcMin, m->ddcMax, pct);
+            if (GetSwBrightPct(m->devName) != 100) {
+                ApplyMonitorGammaBrightness(m->devName, 100);
+                SaveSwBrightPct(m->devName, 100);
+            }
+        } else {
+            if (m->hasDdc && pct > 100) {
+                DdcSetBrightnessPct(m->hMon, m->ddcMin, m->ddcMax, 100);
+            }
+            ApplyMonitorGammaBrightness(m->devName, pct);
+            SaveSwBrightPct(m->devName, pct);
+        }
+        m->brightPct = pct;
+        if (showOsd) ShowMonitorBrightOsd(m->friendly, pct, m->hMon);
+    }
+}
+
 static void AdjustBrightness(int delta) {
+    POINT pt = {0, 0};
+    HMONITOR hm = NULL;
+    if (GetCursorPos(&pt)) hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) {
+        HWND fg = GetForegroundWindow();
+        if (fg) hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    }
+    DispMonInfo mons[MAX_DISP_MONS];
+    int n = QueryDispMonitors(mons, MAX_DISP_MONS, 1);
+    int idx = -1;
+    for (int i = 0; i < n; i++) {
+        if (mons[i].hMon == hm) { idx = i; break; }
+    }
+    if (idx < 0 && n > 0) idx = 0;
+    if (idx >= 0) {
+        DispMonInfo* m = &mons[idx];
+        if (m->isInternal) {
+            int hw = GetHardwareBrightnessPct();
+            g_lastHwBright = hw;
+            if (delta > 0 && (hw >= 99 || g_brightBoostLvl > 0)) {
+                SetSingleMonitorBrightness(m, 100 + (g_brightBoostLvl + 1) * 10, 1);
+                return;
+            }
+            if (delta < 0 && g_brightBoostLvl > 0) {
+                int nextLvl = g_brightBoostLvl - 1;
+                SetSingleMonitorBrightness(m, nextLvl > 0 ? (100 + nextLvl * 10) : 99, 1);
+                return;
+            }
+            int target = hw + delta;
+            if (target < 5) target = 5;
+            if (target > 100) target = 100;
+            SetSingleMonitorBrightness(m, target, 1);
+        } else {
+            int target = m->brightPct + delta;
+            if (target < 15) target = 15;
+            if (target > 200) target = 200;
+            SetSingleMonitorBrightness(m, target, 1);
+        }
+        return;
+    }
+    // Fallback if enumeration failed
     int hw = GetHardwareBrightnessPct();
-    g_lastHwBright = hw;
-    if (delta > 0 && hw >= 100) {
-        ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
-        return;
-    }
-    if (delta < 0 && g_brightBoostLvl > 0) {
-        ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
-        return;
-    }
-    wchar_t args[256];
-    wsprintfW(args,
-        L"-NoProfile -Command \"$m=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness;"
-        L"if($m){$n=[math]::Min(100,[math]::Max(5,$m.CurrentBrightness+(%d)));"
-        L"Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods|"
-        L"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1;Brightness=[byte]$n}|Out-Null}\"",
-        delta);
-    LaunchHidden(L"powershell.exe", args);
+    int target = hw + delta;
+    if (target < 5) target = 5;
+    if (target > 100) target = 100;
+    SetHardwareBrightnessPct(target);
 }
 
 // Native Windows 10/11 Night Light toggle via CloudStore registry binary value
@@ -3523,18 +3951,33 @@ static DWORD WINAPI ExtClickThreadProc(LPVOID param) {
     return 0;
 }
 
+static void ToggleDisplayPopup(HWND anchorBar);
+static void HideDisplayPopup(void);
+static void RefreshDisplayPopupIfVisible(void);
+
 // ---------------- AppBar & TopBar ----------------
 static void SetAppBarPos(HWND hwnd) {
-    int sw = GetSystemMetrics(SM_CXSCREEN);
+    POINT ptZero = { 0, 0 };
+    HMONITOR hPrim = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    RECT monRc = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (hPrim && GetMonitorInfoW(hPrim, &mi)) {
+        monRc = mi.rcMonitor;
+    }
+    int primDpi = GetMonitorDpiValue(hPrim);
+    g_barHeight = BarHeightForDpi(primDpi);
+
     APPBARDATA abd;
     ZeroMemory(&abd, sizeof(abd));
     abd.cbSize = sizeof(abd);
     abd.hWnd = hwnd;
     abd.uEdge = ABE_TOP;
-    abd.rc.left = 0;
-    abd.rc.top = 0;
-    abd.rc.right = sw;
-    abd.rc.bottom = g_barHeight;
+    abd.rc.left = monRc.left;
+    abd.rc.top = monRc.top;
+    abd.rc.right = monRc.right;
+    abd.rc.bottom = monRc.top + g_barHeight;
     SHAppBarMessage(ABM_QUERYPOS, &abd);
     abd.rc.bottom = abd.rc.top + g_barHeight;
     SHAppBarMessage(ABM_SETPOS, &abd);
@@ -4600,6 +5043,526 @@ static void PositionSecondaryMonitor(int dir) {
     }
 }
 
+// ---------------- Native Display Placement & Per-Monitor Brightness Popup ----------------
+static HWND g_hwndDisplay = NULL;
+static int g_dispVisible = 0;
+static DispMonInfo g_dispMons[MAX_DISP_MONS];
+static int g_dispCount = 0;
+static int g_dispSel = 0;
+static int g_dispDirty = 0;
+static int g_dispDragMon = -1;
+static int g_dispDragSlider = -1;
+static POINT g_dispDragStartPt = {0, 0};
+static int g_dispDragOrigX = 0, g_dispDragOrigY = 0;
+static double g_dispCanvasScale = 0.05;
+static RECT g_dispCanvasRc = {0};
+static RECT g_dispBtnRects[8]; // 0=Left, 1=Right, 2=Above, 3=Below, 4=Primary, 5=Apply, 6=OpenDisplay, 7=WinSettings
+static int g_dispHoverBtn = -1;
+
+static void SnapMonitorToAnchor(int idx) {
+    if (idx < 0 || idx >= g_dispCount || g_dispCount < 2) return;
+    DispMonInfo* m = &g_dispMons[idx];
+    // Find nearest other monitor by center distance
+    int best = -1;
+    double bestDist = 1e18;
+    double mcx = m->x + m->w * 0.5;
+    double mcy = m->y + m->h * 0.5;
+    for (int i = 0; i < g_dispCount; i++) {
+        if (i == idx) continue;
+        double ocx = g_dispMons[i].x + g_dispMons[i].w * 0.5;
+        double ocy = g_dispMons[i].y + g_dispMons[i].h * 0.5;
+        double dx = mcx - ocx, dy = mcy - ocy;
+        double d = dx * dx + dy * dy;
+        if (d < bestDist) { bestDist = d; best = i; }
+    }
+    if (best < 0) return;
+    DispMonInfo* a = &g_dispMons[best];
+    // Determine dominant axis relative to anchor
+    double dx = mcx - (a->x + a->w * 0.5);
+    double dy = mcy - (a->y + a->h * 0.5);
+    double normX = fabs(dx) / (double)(a->w + m->w + 1);
+    double normY = fabs(dy) / (double)(a->h + m->h + 1);
+    if (normX >= normY) {
+        // Snap Left or Right
+        m->x = (dx < 0) ? (a->x - m->w) : (a->x + a->w);
+        // Clamp vertical overlap so cursor can cross smoothly
+        int minY = a->y - m->h + 80;
+        int maxY = a->y + a->h - 80;
+        if (m->y < minY) m->y = minY;
+        if (m->y > maxY) m->y = maxY;
+        // Snap top/bottom/center alignment if close
+        if (abs(m->y - a->y) < 90) m->y = a->y;
+        else if (abs((m->y + m->h) - (a->y + a->h)) < 90) m->y = a->y + a->h - m->h;
+        else if (abs((m->y + m->h / 2) - (a->y + a->h / 2)) < 90) m->y = a->y + (a->h - m->h) / 2;
+    } else {
+        // Snap Above or Below
+        m->y = (dy < 0) ? (a->y - m->h) : (a->y + a->h);
+        int minX = a->x - m->w + 80;
+        int maxX = a->x + a->w - 80;
+        if (m->x < minX) m->x = minX;
+        if (m->x > maxX) m->x = maxX;
+        if (abs(m->x - a->x) < 90) m->x = a->x;
+        else if (abs((m->x + m->w) - (a->x + a->w)) < 90) m->x = a->x + a->w - m->w;
+        else if (abs((m->x + m->w / 2) - (a->x + a->w / 2)) < 90) m->x = a->x + (a->w - m->w) / 2;
+    }
+}
+
+static void PlaceSelectedMonitor(int dir) {
+    if (g_dispCount < 2 || g_dispSel < 0 || g_dispSel >= g_dispCount) return;
+    int anchor = -1;
+    for (int i = 0; i < g_dispCount; i++) {
+        if (i != g_dispSel && g_dispMons[i].isPrimary) { anchor = i; break; }
+    }
+    if (anchor < 0) anchor = (g_dispSel == 0) ? 1 : 0;
+    DispMonInfo* m = &g_dispMons[g_dispSel];
+    DispMonInfo* a = &g_dispMons[anchor];
+    if (dir == 0)      { m->x = a->x - m->w;               m->y = a->y + (a->h - m->h) / 2; }
+    else if (dir == 1) { m->x = a->x + a->w;               m->y = a->y + (a->h - m->h) / 2; }
+    else if (dir == 2) { m->x = a->x + (a->w - m->w) / 2;  m->y = a->y - m->h; }
+    else               { m->x = a->x + (a->w - m->w) / 2;  m->y = a->y + a->h; }
+    g_dispDirty = 1;
+}
+
+static void ApplyDisplayLayout(void) {
+    if (g_dispCount <= 0) return;
+    int primIdx = 0;
+    for (int i = 0; i < g_dispCount; i++) {
+        if (g_dispMons[i].isPrimary) { primIdx = i; break; }
+    }
+    int offX = g_dispMons[primIdx].x;
+    int offY = g_dispMons[primIdx].y;
+    int changed = 0;
+    for (int i = 0; i < g_dispCount; i++) {
+        DEVMODEW dm;
+        ZeroMemory(&dm, sizeof(dm));
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(g_dispMons[i].devName, ENUM_CURRENT_SETTINGS, &dm)) {
+            dm.dmFields = DM_POSITION;
+            dm.dmPosition.x = g_dispMons[i].x - offX;
+            dm.dmPosition.y = g_dispMons[i].y - offY;
+            DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+            if (i == primIdx) flags |= CDS_SET_PRIMARY;
+            if (ChangeDisplaySettingsExW(g_dispMons[i].devName, &dm, NULL, flags, NULL) == DISP_CHANGE_SUCCESSFUL) {
+                changed = 1;
+            }
+        }
+    }
+    if (changed) {
+        ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL);
+        g_dispDirty = 0;
+        SetAppBarPos(g_hwndBar);
+        SyncSecondaryBars();
+        g_dispCount = QueryDispMonitors(g_dispMons, MAX_DISP_MONS, 1);
+        if (g_dispSel >= g_dispCount) g_dispSel = 0;
+        if (g_hwndDisplay && g_dispVisible) InvalidateRect(g_hwndDisplay, NULL, FALSE);
+    }
+}
+
+static void PaintDisplayPopup(HWND hwnd, HDC hdcOut) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    HDC hdc = CreateCompatibleDC(hdcOut);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcOut, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+    FillRect(hdc, &rc, g_brBg);
+    SetBkMode(hdc, TRANSPARENT);
+    {
+        HPEN op = (HPEN)SelectObject(hdc, g_penBorder);
+        HBRUSH ob = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, w, h);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+    }
+
+    int padX = Px(14);
+    int curY = Px(12);
+    int innerW = w - padX * 2;
+
+    // Header
+    RECT hdrR = { padX, curY, padX + Px(200), curY + Px(20) };
+    DrawTextCell(hdc, g_fontHead, L"Displays & Brightness", &hdrR, COL_FG, DT_LEFT);
+    RECT subR = { padX + Px(170), curY, w - padX, curY + Px(20) };
+    DrawTextCell(hdc, g_fontSub, g_dispDirty ? L"Unsaved layout" : L"Drag to arrange",
+                 &subR, g_dispDirty ? COL_AMBER : COL_MUTED2, DT_RIGHT);
+    curY += Px(26);
+
+    // Interactive Monitor Map Canvas
+    int canvasH = Px(154);
+    RECT canvas = { padX, curY, w - padX, curY + canvasH };
+    g_dispCanvasRc = canvas;
+    FillRect(hdc, &canvas, g_brCard);
+    {
+        HPEN op = (HPEN)SelectObject(hdc, g_penBorder);
+        HBRUSH ob = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, canvas.left, canvas.top, canvas.right, canvas.bottom);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+    }
+
+    if (g_dispCount > 0) {
+        int minX = g_dispMons[0].x, minY = g_dispMons[0].y;
+        int maxX = g_dispMons[0].x + g_dispMons[0].w, maxY = g_dispMons[0].y + g_dispMons[0].h;
+        for (int i = 1; i < g_dispCount; i++) {
+            if (g_dispMons[i].x < minX) minX = g_dispMons[i].x;
+            if (g_dispMons[i].y < minY) minY = g_dispMons[i].y;
+            if (g_dispMons[i].x + g_dispMons[i].w > maxX) maxX = g_dispMons[i].x + g_dispMons[i].w;
+            if (g_dispMons[i].y + g_dispMons[i].h > maxY) maxY = g_dispMons[i].y + g_dispMons[i].h;
+        }
+        int spanX = maxX - minX; if (spanX < 1) spanX = 1;
+        int spanY = maxY - minY; if (spanY < 1) spanY = 1;
+        int cPad = Px(16);
+        double sx = (double)(innerW - cPad * 2) / (double)spanX;
+        double sy = (double)(canvasH - cPad * 2) / (double)spanY;
+        double sc = (sx < sy) ? sx : sy;
+        if (sc > 0.08) sc = 0.08;
+        g_dispCanvasScale = sc;
+        int drawW = (int)(spanX * sc);
+        int drawH = (int)(spanY * sc);
+        int ox = canvas.left + (innerW - drawW) / 2;
+        int oy = canvas.top + (canvasH - drawH) / 2;
+
+        for (int i = 0; i < g_dispCount; i++) {
+            DispMonInfo* m = &g_dispMons[i];
+            int rx1 = ox + (int)((m->x - minX) * sc);
+            int ry1 = oy + (int)((m->y - minY) * sc);
+            int rx2 = rx1 + (int)(m->w * sc);
+            int ry2 = ry1 + (int)(m->h * sc);
+            if (rx2 - rx1 < Px(42)) rx2 = rx1 + Px(42);
+            if (ry2 - ry1 < Px(30)) ry2 = ry1 + Px(30);
+            RECT cr = { rx1, ry1, rx2, ry2 };
+            m->cardRect = cr;
+
+            int isSel = (i == g_dispSel);
+            COLORREF fillC = isSel ? COL_SEL : COL_HOVER;
+            COLORREF bordC = isSel ? COL_CYAN : (m->isPrimary ? COL_ACCENT : COL_BORDER);
+            FillRoundBox(hdc, &cr, Px(4), fillC, bordC, isSel ? Px(2) : 1);
+
+            wchar_t line1[64], line2[48];
+            wsprintfW(line1, L"%d%s %s", i + 1, m->isPrimary ? L"\u2605" : L"", m->friendly);
+            wsprintfW(line2, L"%dx%d \u00B7 %d%%", m->w, m->h, m->dpi * 100 / 96);
+
+            RECT r1 = { cr.left + Px(4), cr.top + Px(4), cr.right - Px(4), cr.top + (cr.bottom - cr.top) / 2 };
+            RECT r2 = { cr.left + Px(4), cr.top + (cr.bottom - cr.top) / 2, cr.right - Px(4), cr.bottom - Px(3) };
+            DrawTextCell(hdc, g_fontSub, line1, &r1, isSel ? COL_CYAN : COL_FG, DT_CENTER | DT_END_ELLIPSIS);
+            DrawTextCell(hdc, g_fontSub, line2, &r2, COL_MUTED2, DT_CENTER | DT_END_ELLIPSIS);
+        }
+    }
+    curY += canvasH + Px(10);
+
+    // Quick Placement Buttons Row: [<- Left] [-> Right] [^ Above] [v Below] [* Primary] [Apply]
+    {
+        const wchar_t* lbls[6] = { L"\u2190 Left", L"\u2192 Right", L"\u2191 Above", L"\u2193 Below", L"\u2605 Main", L"Apply" };
+        int gap = Px(5);
+        int btnW = (innerW - gap * 5) / 6;
+        int btnH = Px(26);
+        for (int i = 0; i < 6; i++) {
+            int bx = padX + i * (btnW + gap);
+            int bw = (i == 5) ? (w - padX - bx) : btnW;
+            RECT br = { bx, curY, bx + bw, curY + btnH };
+            g_dispBtnRects[i] = br;
+            int hov = (g_dispHoverBtn == i);
+            int isApply = (i == 5 && g_dispDirty);
+            COLORREF fillC = isApply ? RGB(42, 68, 52) : (hov ? COL_HOVER : COL_CARD);
+            COLORREF bordC = isApply ? COL_GREEN : (hov ? COL_CYAN : COL_BORDER);
+            COLORREF txtC  = isApply ? COL_GREEN : (hov ? COL_CYAN : COL_FG);
+            FillRoundBox(hdc, &br, Px(4), fillC, bordC, 1);
+            DrawTextCell(hdc, g_fontSub, lbls[i], &br, txtC, DT_CENTER);
+        }
+        curY += btnH + Px(12);
+    }
+
+    // Per-Monitor Brightness Sliders
+    {
+        RECT lblR = { padX, curY, w - padX, curY + Px(16) };
+        DrawTextCell(hdc, g_fontSub, L"BRIGHTNESS  (PER MONITOR)", &lblR, COL_MUTED2, DT_LEFT);
+        curY += Px(18);
+
+        HBRUSH dcBr = (HBRUSH)GetStockObject(DC_BRUSH);
+        HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+        for (int i = 0; i < g_dispCount; i++) {
+            DispMonInfo* m = &g_dispMons[i];
+            const wchar_t* tag = m->isInternal ? L"LCD" : (m->hasDdc ? L"DDC" : L"SW");
+            wchar_t nameBuf[80], pctBuf[24];
+            wsprintfW(nameBuf, L"%d. %s  [%s]", i + 1, m->friendly, tag);
+            wsprintfW(pctBuf, L"%d%%", m->brightPct);
+
+            RECT nr = { padX, curY, w - padX - Px(54), curY + Px(16) };
+            RECT pr = { w - padX - Px(54), curY, w - padX, curY + Px(16) };
+            DrawTextCell(hdc, g_fontSub, nameBuf, &nr, (i == g_dispSel) ? COL_CYAN : COL_FG, DT_LEFT | DT_END_ELLIPSIS);
+            DrawTextCell(hdc, g_fontSub, pctBuf, &pr, (m->brightPct > 100) ? COL_AMBER : COL_CYAN, DT_RIGHT);
+            curY += Px(17);
+
+            int rowH = Px(20);
+            RECT sr = { padX, curY, w - padX, curY + rowH };
+            m->sliderRect = sr;
+            int trackH = Px(5);
+            int trackY = curY + (rowH - trackH) / 2;
+            RECT trk = { sr.left + Px(4), trackY, sr.right - Px(4), trackY + trackH };
+            FillRect(hdc, &trk, g_brCard);
+            int trkW = trk.right - trk.left;
+            int showPct = m->brightPct;
+            if (showPct < 0) showPct = 0;
+            if (showPct > 100) showPct = 100;
+            int fillW = trkW * showPct / 100;
+
+            HBRUSH oldBr = (HBRUSH)SelectObject(hdc, dcBr);
+            HPEN oldP = (HPEN)SelectObject(hdc, nullPen);
+            if (fillW > 0) {
+                SetDCBrushColor(hdc, (m->brightPct > 100) ? COL_AMBER : ((g_dispDragSlider == i) ? COL_CYAN : COL_ACCENT));
+                Rectangle(hdc, trk.left, trk.top, trk.left + fillW, trk.bottom);
+            }
+            int knobX = trk.left + fillW;
+            int knobR = Px(5);
+            int cy = curY + rowH / 2;
+            SetDCBrushColor(hdc, (m->brightPct > 100) ? COL_AMBER : COL_FG);
+            Ellipse(hdc, knobX - knobR, cy - knobR, knobX + knobR, cy + knobR);
+            SelectObject(hdc, oldP);
+            SelectObject(hdc, oldBr);
+
+            curY += rowH + Px(6);
+        }
+    }
+
+    // Footer: [OpenDisplay] [Windows Display Settings]
+    curY += Px(4);
+    {
+        int gap = Px(8);
+        int halfW = (innerW - gap) / 2;
+        int btnH = Px(28);
+        RECT bOd  = { padX, curY, padX + halfW, curY + btnH };
+        RECT bWin = { bOd.right + gap, curY, w - padX, curY + btnH };
+        g_dispBtnRects[6] = bOd;
+        g_dispBtnRects[7] = bWin;
+
+        FillRoundBox(hdc, &bOd, Px(4), (g_dispHoverBtn == 6) ? COL_HOVER : COL_CARD,
+                     g_odRunning ? COL_GREEN : ((g_dispHoverBtn == 6) ? COL_CYAN : COL_BORDER), 1);
+        DrawTextCell(hdc, g_fontSub, g_odRunning ? L"OpenDisplay: On (Stop)" : L"Start OpenDisplay",
+                     &bOd, g_odRunning ? COL_GREEN : COL_FG, DT_CENTER);
+
+        FillRoundBox(hdc, &bWin, Px(4), (g_dispHoverBtn == 7) ? COL_HOVER : COL_CARD,
+                     (g_dispHoverBtn == 7) ? COL_CYAN : COL_BORDER, 1);
+        DrawTextCell(hdc, g_fontSub, L"Display Settings", &bWin,
+                     (g_dispHoverBtn == 7) ? COL_CYAN : COL_FG, DT_CENTER);
+    }
+
+    BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+}
+
+static void DisplayApplySliderX(int idx, int x) {
+    if (idx < 0 || idx >= g_dispCount) return;
+    DispMonInfo* m = &g_dispMons[idx];
+    int left = m->sliderRect.left + Px(4);
+    int right = m->sliderRect.right - Px(4);
+    if (right <= left) return;
+    int pct = (x - left) * 100 / (right - left);
+    int minP = m->isInternal ? 5 : 15;
+    if (pct < minP) pct = minP;
+    if (pct > 100) pct = 100;
+    SetSingleMonitorBrightness(m, pct, 0);
+    if (g_hwndDisplay) InvalidateRect(g_hwndDisplay, NULL, FALSE);
+}
+
+static LRESULT CALLBACK DisplayPopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintDisplayPopup(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) {
+                HideDisplayPopup();
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { HideDisplayPopup(); return 0; }
+            if (wp == VK_RETURN && g_dispDirty) { ApplyDisplayLayout(); return 0; }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            POINT pt = { x, y };
+            // 1. Check monitor cards on canvas
+            for (int i = g_dispCount - 1; i >= 0; i--) {
+                if (PtInRect(&g_dispMons[i].cardRect, pt)) {
+                    g_dispSel = i;
+                    g_dispDragMon = i;
+                    g_dispDragStartPt = pt;
+                    g_dispDragOrigX = g_dispMons[i].x;
+                    g_dispDragOrigY = g_dispMons[i].y;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+            // 2. Check brightness sliders
+            for (int i = 0; i < g_dispCount; i++) {
+                if (PtInRect(&g_dispMons[i].sliderRect, pt)) {
+                    g_dispSel = i;
+                    g_dispDragSlider = i;
+                    SetCapture(hwnd);
+                    DisplayApplySliderX(i, x);
+                    return 0;
+                }
+            }
+            // 3. Check buttons
+            for (int i = 0; i < 8; i++) {
+                if (PtInRect(&g_dispBtnRects[i], pt)) {
+                    if (i >= 0 && i <= 3) {
+                        PlaceSelectedMonitor(i);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    } else if (i == 4 && g_dispSel >= 0 && g_dispSel < g_dispCount) {
+                        for (int k = 0; k < g_dispCount; k++) g_dispMons[k].isPrimary = (k == g_dispSel) ? 1 : 0;
+                        g_dispDirty = 1;
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    } else if (i == 5) {
+                        ApplyDisplayLayout();
+                    } else if (i == 6) {
+                        if (g_odRunning) {
+                            KillProcessByNameW(L"od-sender.exe");
+                            KillProcessByNameW(L"OpenDisplay.exe");
+                            SystemParametersInfoW(SPI_SETMOUSETRAILS, 0, NULL, SPIF_SENDCHANGE);
+                            g_odRunning = 0;
+                            g_odPrevRunning = 0;
+                        } else {
+                            wchar_t odGui[MAX_PATH];
+                            wsprintfW(odGui, L"%s\\opendisplay\\od-sender-x86_64-pc-windows-msvc\\OpenDisplay.exe", g_configDir);
+                            LaunchHidden(odGui, L"");
+                            SystemParametersInfoW(SPI_SETMOUSETRAILS, 2, NULL, SPIF_SENDCHANGE);
+                            g_odRunning = 1;
+                            g_odPrevRunning = 1;
+                        }
+                        InvalidateTopBar();
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    } else if (i == 7) {
+                        HideDisplayPopup();
+                        ShellOpen(L"ms-settings:display", NULL, NULL);
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            if (g_dispDragMon >= 0 && g_dispDragMon < g_dispCount) {
+                double sc = (g_dispCanvasScale > 0.001) ? g_dispCanvasScale : 0.05;
+                g_dispMons[g_dispDragMon].x = g_dispDragOrigX + (int)((x - g_dispDragStartPt.x) / sc);
+                g_dispMons[g_dispDragMon].y = g_dispDragOrigY + (int)((y - g_dispDragStartPt.y) / sc);
+                g_dispDirty = 1;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (g_dispDragSlider >= 0 && g_dispDragSlider < g_dispCount) {
+                DisplayApplySliderX(g_dispDragSlider, x);
+                return 0;
+            }
+            POINT pt = { x, y };
+            int hov = -1;
+            for (int i = 0; i < 8; i++) {
+                if (PtInRect(&g_dispBtnRects[i], pt)) { hov = i; break; }
+            }
+            if (hov != g_dispHoverBtn) {
+                g_dispHoverBtn = hov;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_dispDragMon >= 0) {
+                SnapMonitorToAnchor(g_dispDragMon);
+                g_dispDragMon = -1;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            if (g_dispDragSlider >= 0) {
+                g_dispDragSlider = -1;
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void HideDisplayPopup(void) {
+    if (!g_dispVisible) return;
+    g_dispVisible = 0;
+    g_dispDragMon = -1;
+    g_dispDragSlider = -1;
+    if (g_hwndDisplay) {
+        if (GetCapture() == g_hwndDisplay) ReleaseCapture();
+        ShowWindow(g_hwndDisplay, SW_HIDE);
+    }
+    InvalidateTopBar();
+}
+
+static void RefreshDisplayPopupIfVisible(void) {
+    if (!g_dispVisible || !g_hwndDisplay) return;
+    g_dispCount = QueryDispMonitors(g_dispMons, MAX_DISP_MONS, 1);
+    if (g_dispSel >= g_dispCount) g_dispSel = 0;
+    InvalidateRect(g_hwndDisplay, NULL, FALSE);
+}
+
+static void ToggleDisplayPopup(HWND anchorBar) {
+    if (g_dispVisible) {
+        HideDisplayPopup();
+        return;
+    }
+    static int dispClassReg = 0;
+    if (!dispClassReg) {
+        WNDCLASSEXW wc = { sizeof(wc) };
+        wc.lpfnWndProc = DisplayPopupProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = L"OmalikeDisplayWnd";
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        RegisterClassExW(&wc);
+        dispClassReg = 1;
+    }
+    if (!g_hwndDisplay) {
+        g_hwndDisplay = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"OmalikeDisplayWnd", L"Displays & Brightness",
+            WS_POPUP, 0, 0, Px(440), Px(360),
+            NULL, NULL, g_hInst, NULL);
+    }
+    if (!g_hwndDisplay) return;
+
+    g_dispCount = QueryDispMonitors(g_dispMons, MAX_DISP_MONS, 1);
+    if (g_dispSel >= g_dispCount) g_dispSel = 0;
+    g_dispDirty = 0;
+    g_dispHoverBtn = -1;
+    g_dispDragMon = -1;
+    g_dispDragSlider = -1;
+
+    int w = Px(440);
+    int h = Px(280) + g_dispCount * Px(43);
+
+    HMONITOR hm = anchorBar ? MonitorFromWindow(anchorBar, MONITOR_DEFAULTTONEAREST) : NULL;
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    RECT wa;
+    if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    int x = wa.right - w - Px(12);
+    int y = wa.top + Px(6);
+    if (x < wa.left + Px(8)) x = wa.left + Px(8);
+
+    g_dispVisible = 1;
+    SetWindowPos(g_hwndDisplay, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    ForceForegroundWindow(g_hwndDisplay);
+    InvalidateRect(g_hwndDisplay, NULL, FALSE);
+    InvalidateTopBar();
+}
+
 static void ShowOpenDisplayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -4642,8 +5605,51 @@ static void ShowOpenDisplayMenu(HWND hwnd) {
     }
 }
 
+static void PositionSecAppBar(SecBarSlot* slot) {
+    if (!slot || !slot->hwnd) return;
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (slot->hMon && GetMonitorInfoW(slot->hMon, &mi)) {
+        slot->monRc = mi.rcMonitor;
+    }
+    int dpi = GetMonitorDpiValue(slot->hMon);
+    slot->dpi = dpi;
+    slot->barH = BarHeightForDpi(dpi);
+
+    APPBARDATA abd;
+    ZeroMemory(&abd, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = slot->hwnd;
+    abd.uEdge = ABE_TOP;
+    abd.rc.left = slot->monRc.left;
+    abd.rc.top = slot->monRc.top;
+    abd.rc.right = slot->monRc.right;
+    abd.rc.bottom = slot->monRc.top + slot->barH;
+    SHAppBarMessage(ABM_QUERYPOS, &abd);
+    abd.rc.bottom = abd.rc.top + slot->barH;
+    SHAppBarMessage(ABM_SETPOS, &abd);
+    SetWindowPos(slot->hwnd, slot->fullscreen ? HWND_BOTTOM : HWND_TOPMOST,
+                 abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left, slot->barH,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
 static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    SecBarSlot* slot = (SecBarSlot*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    int dpi = (slot && slot->dpi >= 96) ? slot->dpi : 96;
+    HFONT fBar = (slot && slot->fontBar) ? slot->fontBar : g_fontBar;
+
     switch (msg) {
+        case WM_APP_SECBAR_CB:
+            if (wp == ABN_POSCHANGED && slot) {
+                PositionSecAppBar(slot);
+            } else if (wp == ABN_FULLSCREENAPP && slot) {
+                slot->fullscreen = (lp != 0) ? 1 : 0;
+                SetWindowPos(hwnd, slot->fullscreen ? HWND_BOTTOM : HWND_TOPMOST,
+                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return 0;
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdcOut = BeginPaint(hwnd, &ps);
@@ -4654,7 +5660,7 @@ static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
             FillRect(hdc, &rc, g_brBg);
 
-            int lx = Px(10);
+            int lx = SecPx(dpi, 10);
             WorkspaceInfo wsCopy[MAX_WS];
             int wsCount = 0;
             wchar_t titleCopy[64] = {0};
@@ -4667,63 +5673,70 @@ static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             for (int i = 0; i < wsCount; i++) {
                 const wchar_t* label = wsCopy[i].isScratch ? L"\u25C6" : wsCopy[i].name;
-                int tw = MeasureTextW(hdc, g_fontBar, label) + Px(12);
+                int tw = MeasureTextW(hdc, fBar, label) + SecPx(dpi, 12);
                 RECT wr = { lx, 0, lx + tw, h };
                 if (wsCopy[i].isScratch) {
-                    RECT pill = { wr.left + Px(2), Px(4), wr.right - Px(2), h - Px(4) };
+                    RECT pill = { wr.left + SecPx(dpi, 2), SecPx(dpi, 4), wr.right - SecPx(dpi, 2), h - SecPx(dpi, 4) };
                     HBRUSH sBr = CreateSolidBrush(RGB(15, 20, 38));
                     FillRect(hdc, &pill, sBr);
                     DeleteObject(sBr);
-                    DrawTextCell(hdc, g_fontBar, label, &wr, wsCopy[i].hasFocus ? COL_CYAN : COL_FG, DT_CENTER);
+                    DrawTextCell(hdc, fBar, label, &wr, wsCopy[i].hasFocus ? COL_CYAN : COL_FG, DT_CENTER);
                 } else {
                     COLORREF wsCol = GetWorkspaceColor(wsCopy[i].name);
                     COLORREF c = wsCopy[i].hasFocus ? wsCol : (wsCopy[i].isDisplayed ? DimColor(wsCol, 0.85) : DimColor(wsCol, 0.50));
-                    DrawTextCell(hdc, g_fontBar, label, &wr, c, DT_CENTER);
+                    DrawTextCell(hdc, fBar, label, &wr, c, DT_CENTER);
                     if (wsCopy[i].hasFocus) {
                         HPEN p = CreatePen(PS_SOLID, 1, wsCol);
                         HPEN op = (HPEN)SelectObject(hdc, p);
-                        MoveToEx(hdc, wr.left + Px(3), h - Px(1), NULL);
-                        LineTo(hdc, wr.right - Px(3), h - Px(1));
+                        MoveToEx(hdc, wr.left + SecPx(dpi, 3), h - SecPx(dpi, 1), NULL);
+                        LineTo(hdc, wr.right - SecPx(dpi, 3), h - SecPx(dpi, 1));
                         SelectObject(hdc, op);
                         DeleteObject(p);
                     }
                 }
-                lx = wr.right + Px(2);
+                lx = wr.right + SecPx(dpi, 2);
             }
 
-            int rx = w - Px(10);
-            int odW = Px(18);
+            int rx = w - SecPx(dpi, 10);
+            int odW = SecPx(dpi, 18);
             RECT odR = { rx - odW, 0, rx, h };
             {
                 COLORREF odCol = g_odRunning ? RGB(158, 206, 106) : COL_MUTED;
                 HPEN odPen = CreatePen(PS_SOLID, 1, odCol);
                 HPEN oldP = (HPEN)SelectObject(hdc, odPen);
                 HBRUSH oldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                int mw = Px(11), mh = Px(7);
+                int mw = SecPx(dpi, 11), mh = SecPx(dpi, 7);
                 int mx = odR.left + (odW - mw) / 2;
-                int my = (h - (mh + Px(2))) / 2;
+                int my = (h - (mh + SecPx(dpi, 2))) / 2;
                 Rectangle(hdc, mx, my, mx + mw, my + mh);
                 int cx = mx + mw / 2;
                 MoveToEx(hdc, cx, my + mh, NULL);
-                LineTo(hdc, cx, my + mh + Px(2));
-                MoveToEx(hdc, cx - Px(3), my + mh + Px(2), NULL);
-                LineTo(hdc, cx + Px(3) + 1, my + mh + Px(2));
+                LineTo(hdc, cx, my + mh + SecPx(dpi, 2));
+                MoveToEx(hdc, cx - SecPx(dpi, 3), my + mh + SecPx(dpi, 2), NULL);
+                LineTo(hdc, cx + SecPx(dpi, 3) + 1, my + mh + SecPx(dpi, 2));
                 SelectObject(hdc, oldBr);
                 SelectObject(hdc, oldP);
                 DeleteObject(odPen);
             }
-            rx = odR.left - Px(8);
+            rx = odR.left - SecPx(dpi, 8);
 
             if (g_clockText[0]) {
-                int clkW = MeasureTextW(hdc, g_fontBar, g_clockText) + Px(6);
+                int clkW = MeasureTextW(hdc, fBar, g_clockText) + SecPx(dpi, 6);
                 RECT clkR = { rx - clkW, 0, rx, h };
-                DrawTextCell(hdc, g_fontBar, g_clockText, &clkR, COL_CYAN, DT_RIGHT);
-                rx = clkR.left - Px(12);
+                DrawTextCell(hdc, fBar, g_clockText, &clkR, COL_CYAN, DT_RIGHT);
+                rx = clkR.left - SecPx(dpi, 12);
             }
 
-            if (titleCopy[0] && rx - lx > Px(60)) {
-                RECT tr = { lx + Px(10), 0, rx, h };
-                DrawTextCell(hdc, g_fontBar, titleCopy, &tr, COL_TITLE, DT_LEFT | DT_END_ELLIPSIS);
+            if (titleCopy[0] && rx - lx > SecPx(dpi, 60)) {
+                RECT tr = { lx + SecPx(dpi, 10), 0, rx, h };
+                DrawTextCell(hdc, fBar, titleCopy, &tr, COL_TITLE, DT_LEFT | DT_END_ELLIPSIS);
+            }
+
+            {
+                HPEN oldP = (HPEN)SelectObject(hdc, g_penBorder);
+                MoveToEx(hdc, 0, h - 1, NULL);
+                LineTo(hdc, w, h - 1);
+                SelectObject(hdc, oldP);
             }
 
             BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
@@ -4733,19 +5746,28 @@ static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_LBUTTONDOWN: {
+        case WM_RBUTTONDOWN: {
             int x = (short)LOWORD(lp);
             RECT rc; GetClientRect(hwnd, &rc);
-            if (x >= rc.right - Px(32)) {
+            if (x >= rc.right - SecPx(dpi, 32)) {
                 ShowOpenDisplayMenu(hwnd);
                 return 0;
             }
-            int lx = Px(10);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            int x = (short)LOWORD(lp);
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (x >= rc.right - SecPx(dpi, 32)) {
+                ToggleDisplayPopup(hwnd);
+                return 0;
+            }
+            int lx = SecPx(dpi, 10);
             HDC hdc = GetDC(hwnd);
             EnterCriticalSection(&g_stateLock);
             for (int i = 0; i < g_wsCount; i++) {
                 const wchar_t* label = g_ws[i].isScratch ? L"\u25C6" : g_ws[i].name;
-                int tw = MeasureTextW(hdc, g_fontBar, label) + Px(12);
+                int tw = MeasureTextW(hdc, fBar, label) + SecPx(dpi, 12);
                 if (x >= lx && x < lx + tw) {
                     char nm[32], cmd[96];
                     WideCharToMultiByte(CP_UTF8, 0, g_ws[i].name, -1, nm, sizeof(nm), NULL, NULL);
@@ -4755,7 +5777,7 @@ static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     WsSendText(cmd);
                     return 0;
                 }
-                lx += tw + Px(2);
+                lx += tw + SecPx(dpi, 2);
             }
             LeaveCriticalSection(&g_stateLock);
             ReleaseDC(hwnd, hdc);
@@ -4765,24 +5787,15 @@ static LRESULT CALLBACK SecBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void RegisterSecAppBar(HWND hwnd, RECT monRc) {
+static void RegisterSecAppBar(SecBarSlot* slot) {
+    if (!slot || !slot->hwnd) return;
     APPBARDATA abd;
     ZeroMemory(&abd, sizeof(abd));
     abd.cbSize = sizeof(abd);
-    abd.hWnd = hwnd;
-    abd.uCallbackMessage = WM_APP + 43;
+    abd.hWnd = slot->hwnd;
+    abd.uCallbackMessage = WM_APP_SECBAR_CB;
     SHAppBarMessage(ABM_NEW, &abd);
-    abd.uEdge = ABE_TOP;
-    abd.rc.left = monRc.left;
-    abd.rc.top = monRc.top;
-    abd.rc.right = monRc.right;
-    abd.rc.bottom = monRc.top + g_barHeight;
-    SHAppBarMessage(ABM_QUERYPOS, &abd);
-    abd.rc.bottom = abd.rc.top + g_barHeight;
-    SHAppBarMessage(ABM_SETPOS, &abd);
-    SetWindowPos(hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top,
-                 abd.rc.right - abd.rc.left, g_barHeight,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PositionSecAppBar(slot);
 }
 
 static void UnregisterSecAppBar(HWND hwnd) {
@@ -4798,6 +5811,8 @@ static BOOL CALLBACK EnumSecMonProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, L
     MONITORINFO mi; mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(hMon, &mi) && !(mi.dwFlags & MONITORINFOF_PRIMARY)) {
         if (g_secBarCount < 4) {
+            int dpi = GetMonitorDpiValue(hMon);
+            int barH = BarHeightForDpi(dpi);
             int x = mi.rcMonitor.left;
             int y = mi.rcMonitor.top;
             int w = mi.rcMonitor.right - mi.rcMonitor.left;
@@ -4805,11 +5820,20 @@ static BOOL CALLBACK EnumSecMonProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, L
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 L"OmalikeSecBarWnd", L"OmalikeSecBar",
                 WS_POPUP | WS_VISIBLE,
-                x, y, w, g_barHeight,
+                x, y, w, barH,
                 NULL, NULL, g_hInst, NULL);
             if (hSec) {
-                RegisterSecAppBar(hSec, mi.rcMonitor);
-                g_hwndSecBars[g_secBarCount++] = hSec;
+                SecBarSlot* slot = &g_secBars[g_secBarCount++];
+                ZeroMemory(slot, sizeof(*slot));
+                slot->hwnd = hSec;
+                slot->hMon = hMon;
+                slot->monRc = mi.rcMonitor;
+                slot->dpi = dpi;
+                slot->barH = barH;
+                slot->fontBar = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+                SetWindowLongPtrW(hSec, GWLP_USERDATA, (LONG_PTR)slot);
+                RegisterSecAppBar(slot);
             }
         }
     }
@@ -4828,11 +5852,14 @@ static void SyncSecondaryBars(void) {
         classReg = 1;
     }
     for (int i = 0; i < g_secBarCount; i++) {
-        if (g_hwndSecBars[i]) {
-            UnregisterSecAppBar(g_hwndSecBars[i]);
-            DestroyWindow(g_hwndSecBars[i]);
+        if (g_secBars[i].hwnd) {
+            UnregisterSecAppBar(g_secBars[i].hwnd);
+            DestroyWindow(g_secBars[i].hwnd);
         }
-        g_hwndSecBars[i] = NULL;
+        if (g_secBars[i].fontBar) {
+            DeleteObject(g_secBars[i].fontBar);
+        }
+        ZeroMemory(&g_secBars[i], sizeof(g_secBars[i]));
     }
     g_secBarCount = 0;
     g_lastMonCount = GetSystemMetrics(SM_CMONITORS);
@@ -5063,11 +6090,11 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (UpdateSystemStats()) InvalidateTopBar();
                 for (int i = 0; i < g_secBarCount; i++) {
-                    if (g_hwndSecBars[i]) {
-                        if (!g_barFullscreen) {
-                            SetWindowPos(g_hwndSecBars[i], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if (g_secBars[i].hwnd) {
+                        if (!g_secBars[i].fullscreen) {
+                            SetWindowPos(g_secBars[i].hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         }
-                        InvalidateRect(g_hwndSecBars[i], NULL, FALSE);
+                        InvalidateRect(g_secBars[i].hwnd, NULL, FALSE);
                     }
                 }
             } else if (wp == TIMER_HOTBAR) {
@@ -5078,7 +6105,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     POINT hPt;
                     int anyBtn = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
                                  ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-                    if (!anyBtn && !g_ctrlVisible && !g_expVisible && !g_scratchVisible &&
+                    if (!anyBtn && !g_ctrlVisible && !g_expVisible && !g_scratchVisible && !g_dispVisible &&
                         GetCursorPos(&hPt) && (hPt.x != s_lastHoverPt.x || hPt.y != s_lastHoverPt.y)) {
                         s_lastHoverPt = hPt;
                         if (!IsPointInTaskbar(hPt)) {
@@ -5319,6 +6346,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DISPLAYCHANGE:
             SetAppBarPos(hwnd);
             SyncSecondaryBars();
+            RefreshDisplayPopupIfVisible();
             InvalidateTopBar();
             return 0;
 
@@ -5346,15 +6374,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_VIVID_STEP: {
             int dir = (int)wp;
-            int hw = GetHardwareBrightnessPct();
-            g_lastHwBright = hw;
-            if (dir > 0) {
-                if (hw < 100) AdjustBrightness(10);
-                else ApplyGammaBrightBoostLevel(g_brightBoostLvl + 1, 1);
-            } else {
-                if (g_brightBoostLvl > 0) ApplyGammaBrightBoostLevel(g_brightBoostLvl - 1, 1);
-                else AdjustBrightness(-10);
-            }
+            AdjustBrightness(dir > 0 ? 10 : -10);
+            RefreshDisplayPopupIfVisible();
             return 0;
         }
 
@@ -5454,6 +6475,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ShowToolsQuickMenu(hwnd, &g_rcApps);
             } else if (strcmp(id, "tools") == 0) {
                 ShowToolsQuickMenu(hwnd, &g_rcTools);
+            } else if (strcmp(id, "od") == 0) {
+                ShowOpenDisplayMenu(hwnd);
             }
             return 0;
         }
@@ -5466,7 +6489,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (strcmp(id, "tools") == 0) {
                 ShowToolsQuickMenu(hwnd, &g_rcTools);
             } else if (strcmp(id, "od") == 0) {
-                ShowOpenDisplayMenu(hwnd);
+                ToggleDisplayPopup(hwnd);
             } else if (strcmp(id, "apps") == 0) {
                 ToggleExpose();
             } else if (strcmp(id, "cpu") == 0) {
@@ -5804,7 +6827,7 @@ static void RunControlAction(int act) {
         case ACT_NIGHT:
             if (!ToggleNightLight()) ShellOpen(L"ms-settings:nightlight", NULL, NULL);
             break;
-        case ACT_MON_PANEL:   RunPsHidden(L"monitor-panel.ps1", L""); break;
+        case ACT_MON_PANEL:   HideControl(); ToggleDisplayPopup(g_hwndBar); break;
         case ACT_DISPLAY_SETTINGS: ShellOpen(L"ms-settings:display", NULL, NULL); break;
         case ACT_BRIGHT_BOOST: ApplyGammaBrightBoost(!g_brightBoost); break;
         case ACT_FAN_BIOS:    SetFanMode("bios"); break;
@@ -6737,7 +7760,7 @@ static void PositionExposeOnRight(void) {
     int waW = wa.right - wa.left;
     int margin = Px(12);
     int taskbarReserve = Px(56);
-    int topY = wa.top + (isPrim ? (wa.top < g_barHeight ? (g_barHeight - wa.top) : 0) : g_barHeight) + margin;
+    int topY = wa.top + margin;
     int availH = wa.bottom - taskbarReserve - margin - topY;
     if (availH < Px(260)) availH = Px(260);
     int w = waW * 2 / 5;
@@ -6753,7 +7776,7 @@ static void PositionExposeFullscreen(void) {
     RECT wa;
     int isPrim = 1;
     GetFocusedMonitorWorkArea(&wa, &isPrim);
-    int topY = wa.top + (isPrim ? 0 : g_barHeight);
+    int topY = wa.top;
     int x = wa.left;
     int y = topY;
     int w = wa.right - wa.left;
@@ -10990,6 +12013,16 @@ static void QuitAll(void) {
         RemoveTrayIcon(g_hwndBar);
         UnregisterAppBar(g_hwndBar);
     }
+    for (int i = 0; i < g_secBarCount; i++) {
+        if (g_secBars[i].hwnd) {
+            UnregisterSecAppBar(g_secBars[i].hwnd);
+            DestroyWindow(g_secBars[i].hwnd);
+        }
+        if (g_secBars[i].fontBar) DeleteObject(g_secBars[i].fontBar);
+        ZeroMemory(&g_secBars[i], sizeof(g_secBars[i]));
+    }
+    g_secBarCount = 0;
+    HideDisplayPopup();
     EnterCriticalSection(&g_wsSockLock);
     if (g_wsSock != INVALID_SOCKET) {
         closesocket(g_wsSock);
@@ -11232,7 +12265,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         return 0;
     }
 
-    SetProcessDPIAware();
+    {
+        HMODULE hU32 = GetModuleHandleW(L"user32.dll");
+        typedef BOOL (WINAPI *FnSetDpiCtx)(HANDLE);
+        FnSetDpiCtx pSetDpi = hU32 ? (FnSetDpiCtx)GetProcAddress(hU32, "SetProcessDpiAwarenessContext") : NULL;
+        if (!pSetDpi || !pSetDpi((HANDLE)(INT_PTR)-4)) {
+            SetProcessDPIAware();
+        }
+    }
     {
         HMODULE hUx = LoadLibraryW(L"uxtheme.dll");
         if (hUx) {
@@ -11255,6 +12295,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     UpdateSystemStats();
     LoadShellState();
     LoadBarExtensions();
+    RestoreSavedExternalBrightness();
 
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_evCtrlToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_TOGGLE);
