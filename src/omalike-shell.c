@@ -1371,9 +1371,12 @@ static void ShowOsdOnMonitor(HMONITOR hm) {
     RECT wa;
     if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int monDpi = GetMonitorDpiValue(hm);
+    w = SecPx(monDpi, 248);
+    h = SecPx(monDpi, 46);
     int x = (wa.left + wa.right - w) / 2;
     // Always sit above Windows 11's native Shell OSD (which renders in a higher Z-band)
-    int y = wa.bottom - h - Px(78);
+    int y = wa.bottom - h - SecPx(monDpi, 78);
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
@@ -1434,8 +1437,8 @@ static void HandleHardwareBrightnessChange(int hwNow) {
         return;
     }
 
-    // Ignore our own revert/park echo broadcasts
-    if (hwNow == g_lastHwBright) {
+    // Ignore our own revert/park echo broadcasts and stale polls during cooldown
+    if (hwNow == g_lastHwBright || tickNow < g_hwSetCooldownUntil) {
         return;
     }
 
@@ -1453,8 +1456,8 @@ static void HandleHardwareBrightnessChange(int hwNow) {
             else if (restoreHw <= 0) restoreHw = 1;
             // Revert laptop backlight immediately so only the target external monitor changes
             SetHardwareBrightnessPct(restoreHw);
-            g_hwSetCooldownUntil = tickNow + 100;
-            if ((tickNow - g_lastExtBrightStepTick) >= 55) {
+            g_hwSetCooldownUntil = tickNow + 140;
+            if ((tickNow - g_lastExtBrightStepTick) >= 140) {
                 g_lastExtBrightStepTick = tickNow;
                 DWORD mn = 0, cur = 100, mx = 100;
                 if (DdcGetCached(mons[tIdx].hMon, mons[tIdx].devName, &mn, &cur, &mx)) {
