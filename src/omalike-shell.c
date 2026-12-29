@@ -19,6 +19,7 @@
 #include <setupapi.h>
 #include <winioctl.h>
 #include <batclass.h>
+#include <sddl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -12366,6 +12367,39 @@ static void FreeGdiResources(void) {
     }
 }
 
+static HANDLE CreateCrossIlEventW(const wchar_t* name) {
+    SECURITY_ATTRIBUTES sa;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    LPSECURITY_ATTRIBUTES pSa = NULL;
+    // Allow Medium-IL standard user processes (e.g. GlazeWM) to signal events when daemon runs elevated
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &pSD, NULL)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSD;
+        sa.bInheritHandle = FALSE;
+        pSa = &sa;
+    }
+    HANDLE h = CreateEventW(pSa, FALSE, FALSE, name);
+    if (pSD) LocalFree(pSD);
+    return h;
+}
+
+static HANDLE CreateCrossIlMutexW(const wchar_t* name) {
+    SECURITY_ATTRIBUTES sa;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    LPSECURITY_ATTRIBUTES pSa = NULL;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &pSD, NULL)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSD;
+        sa.bInheritHandle = FALSE;
+        pSa = &sa;
+    }
+    HANDLE h = CreateMutexW(pSa, TRUE, name);
+    if (pSD) LocalFree(pSD);
+    return h;
+}
+
 static int SignalNamedEvent(const wchar_t* name) {
     HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
     if (ev) { SetEvent(ev); CloseHandle(ev); return 1; }
@@ -12471,12 +12505,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     if (optPinClip && SignalNamedEvent(EV_PIN_CLIP)) return 0;
     if (optOcrClip && SignalNamedEvent(EV_OCR_CLIP)) return 0;
 
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+    HANDLE hMutex = CreateCrossIlMutexW(MUTEX_NAME);
     if (optRestartWait && hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         for (int w = 0; w < 20; w++) {
             CloseHandle(hMutex);
             Sleep(100);
-            hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+            hMutex = CreateCrossIlMutexW(MUTEX_NAME);
             if (hMutex && GetLastError() != ERROR_ALREADY_EXISTS) break;
         }
     }
@@ -12527,18 +12561,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     RestoreSavedExternalBrightness();
 
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    g_evCtrlToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_TOGGLE);
-    g_evExposeToggle = CreateEventW(NULL, FALSE, FALSE, EV_EXPOSE_TOGGLE);
-    g_evTermToggle   = CreateEventW(NULL, FALSE, FALSE, EV_TERM_TOGGLE);
-    g_evBatToggle    = CreateEventW(NULL, FALSE, FALSE, EV_BAT_TOGGLE);
-    g_evClipToggle   = CreateEventW(NULL, FALSE, FALSE, EV_CLIP_TOGGLE);
-    g_evEmojiToggle  = CreateEventW(NULL, FALSE, FALSE, EV_EMOJI_TOGGLE);
-    g_evPinClip      = CreateEventW(NULL, FALSE, FALSE, EV_PIN_CLIP);
-    g_evOcrClip      = CreateEventW(NULL, FALSE, FALSE, EV_OCR_CLIP);
-    g_evStop         = CreateEventW(NULL, FALSE, FALSE, EV_CTRL_STOP);
+    g_evCtrlToggle   = CreateCrossIlEventW(EV_CTRL_TOGGLE);
+    g_evExposeToggle = CreateCrossIlEventW(EV_EXPOSE_TOGGLE);
+    g_evTermToggle   = CreateCrossIlEventW(EV_TERM_TOGGLE);
+    g_evBatToggle    = CreateCrossIlEventW(EV_BAT_TOGGLE);
+    g_evClipToggle   = CreateCrossIlEventW(EV_CLIP_TOGGLE);
+    g_evEmojiToggle  = CreateCrossIlEventW(EV_EMOJI_TOGGLE);
+    g_evPinClip      = CreateCrossIlEventW(EV_PIN_CLIP);
+    g_evOcrClip      = CreateCrossIlEventW(EV_OCR_CLIP);
+    g_evStop         = CreateCrossIlEventW(EV_CTRL_STOP);
     g_evExtRefresh   = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (int i = 0; i < 7; i++) {
-        g_evCtrlPage[i] = CreateEventW(NULL, FALSE, FALSE, g_evCtrlPageNames[i]);
+        g_evCtrlPage[i] = CreateCrossIlEventW(g_evCtrlPageNames[i]);
     }
 
     // Register window classes
