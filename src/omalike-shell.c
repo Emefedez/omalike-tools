@@ -1344,7 +1344,8 @@ static LRESULT CALLBACK VividOsdProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 static void ShowOsdOnMonitor(HMONITOR hm) {
-    int w = Px(240), h = Px(46);
+    int w = g_osdCustom ? Px(264) : Px(240);
+    int h = g_osdCustom ? Px(54) : Px(46);
     if (!g_hwndVividOsd) {
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
@@ -1370,7 +1371,8 @@ static void ShowOsdOnMonitor(HMONITOR hm) {
     if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = (wa.left + wa.right - w) / 2;
-    int y = wa.bottom - h - Px(78);
+    // External monitor OSD covers Windows 11's native laptop-only slider; Vivid Boost sits above it
+    int y = g_osdCustom ? (wa.bottom - h - Px(12)) : (wa.bottom - h - Px(78));
     SetWindowPos(g_hwndVividOsd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_hwndVividOsd, NULL, FALSE);
     SetTimer(g_hwndVividOsd, TIMER_VIVID_OSD, 1400, NULL);
