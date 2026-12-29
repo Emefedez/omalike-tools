@@ -636,6 +636,7 @@ static int g_toolHotbar = 1;
 static int g_toolAutoPower = 1;
 static int g_toolExtensions = 1;
 static int g_toolNoTurboAc = 0;
+static int g_toolAutoUnstick = 1;
 static int g_brightBoost = 0;
 static int g_brightBoostLvl = 0; // 0=normal (100%), 1..10 = 110%..200% Vivid gamma overdrive (10% steps)
 static int g_lastHwBright = 100;
@@ -1500,11 +1501,83 @@ static void EnsureGlazeWMRunning(void) {
     }
 }
 
+static const WORD K_MOD_VKS[8] = {
+    VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN
+};
+static volatile LONG g_physModDown[8] = {0};
+static volatile DWORD g_physModTick[8] = {0};
+
+static void ReleaseSingleVk(WORD vk) {
+    INPUT inp;
+    ZeroMemory(&inp, sizeof(inp));
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wVk = vk;
+    inp.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    inp.ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(1, &inp, sizeof(INPUT));
+}
+
+static void ShowNativeToast(const wchar_t* title, const wchar_t* msg, COLORREF tone, int durationMs);
+
+static void UnstickModifierKeys(int showToast) {
+    for (int i = 0; i < 8; i++) {
+        g_physModDown[i] = 0;
+        ReleaseSingleVk(K_MOD_VKS[i]);
+    }
+    ReleaseSingleVk(VK_SHIFT);
+    ReleaseSingleVk(VK_CONTROL);
+    ReleaseSingleVk(VK_MENU);
+    if (showToast) {
+        ShowNativeToast(L"Keys Unstuck", L"Released Shift / Ctrl / Alt / Win", COL_CYAN, 1400);
+    }
+}
+
+static void CheckAndHealStuckModifiers(void) {
+    if (!g_toolAutoUnstick) return;
+    DWORD now = GetTickCount();
+    int anyMouse = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                   ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                   ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    int healedShift = 0;
+    for (int i = 0; i < 8; i++) {
+        WORD vk = K_MOD_VKS[i];
+        int osDown = ((GetAsyncKeyState(vk) & 0x8000) != 0);
+        LONG phys = g_physModDown[i];
+        if (!phys && osDown) {
+            // OS thinks modifier is down even though physical keyup was already observed
+            ReleaseSingleVk(vk);
+            if (vk == VK_LSHIFT || vk == VK_RSHIFT) healedShift = 1;
+        } else if (phys && !anyMouse && (now - g_physModTick[i]) >= 1200) {
+            // Physical keyup was dropped (no keyboard auto-repeat for >1.2s and no mouse drag)
+            g_physModDown[i] = 0;
+            if (osDown) {
+                ReleaseSingleVk(vk);
+                if (vk == VK_LSHIFT || vk == VK_RSHIFT) healedShift = 1;
+            }
+        }
+    }
+    if (healedShift) {
+        ReleaseSingleVk(VK_SHIFT);
+    }
+}
+
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && lParam) {
         KBDLLHOOKSTRUCT* kb = (KBDLLHOOKSTRUCT*)lParam;
         if (!(kb->flags & LLKHF_INJECTED)) {
             DWORD vk = kb->vkCode;
+            // Track physical modifier key state for automatic stuck-key healing
+            for (int mi = 0; mi < 8; mi++) {
+                if (vk == K_MOD_VKS[mi]) {
+                    if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                        g_physModDown[mi] = 1;
+                        g_physModTick[mi] = GetTickCount();
+                    } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+                        g_physModDown[mi] = 0;
+                    }
+                    break;
+                }
+            }
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
                 int winHeld = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
                               ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
@@ -4698,6 +4771,7 @@ static const ToolsMenuItem g_toolsMenuItems[] = {
     { 3008, L"All Apps (Expose)",    L"Win+Space",      RGB(0x7a, 0xa2, 0xf7) },
     { 3009, L"Terminal Switcher",    L"Win+Alt+Enter",  RGB(0x9e, 0xce, 0x6a) },
     { 3010, L"T480s Control",        L"Win+Shift+O",    RGB(0xc0, 0xca, 0xf5) },
+    { 3011, L"Unstick Shift / Mods", L"Fix stuck keys", RGB(0xf7, 0x76, 0x8e) },
 };
 #define TOOLS_MENU_COUNT ((int)(sizeof(g_toolsMenuItems) / sizeof(g_toolsMenuItems[0])))
 
@@ -4726,6 +4800,7 @@ static void ExecuteToolsMenuCmd(int cmd) {
         case 3008: ToggleExpose(); break;
         case 3009: ToggleTermSwitcher(); break;
         case 3010: ToggleControl(); break;
+        case 3011: UnstickModifierKeys(1); break;
     }
 }
 
@@ -6160,6 +6235,7 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (wp == TIMER_HOTBAR) {
+                CheckAndHealStuckModifiers();
                 // Native elevated focus-follows-cursor (only when cursor actually moves, never steals from popups/menus)
                 {
                     static POINT s_lastHoverPt = { -99999, -99999 };
@@ -6657,9 +6733,9 @@ enum {
     ACT_PWR_SAVER, ACT_PWR_BAL, ACT_PWR_HIGH,
     ACT_BRI_UP, ACT_BRI_DN, ACT_NIGHT, ACT_MON_PANEL, ACT_DISPLAY_SETTINGS, ACT_BRIGHT_BOOST,
     ACT_FAN_BIOS, ACT_FAN_AUTO, ACT_FAN_QUIET, ACT_FAN_COOL, ACT_FAN_LVL_DN, ACT_FAN_LVL_UP, ACT_FAN_MAX, ACT_FAN_APP, ACT_THROTTLE,
-    ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON, ACT_RESTART_ADMIN,
+    ACT_TASKBAR, ACT_VANTAGE_OFF, ACT_VANTAGE_ON, ACT_RESTART_ADMIN, ACT_UNSTICK_KEYS,
     ACT_LOCK, ACT_SLEEP, ACT_RESTART, ACT_POWEROFF,
-    ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT, ACT_TOOL_NO_TURBO
+    ACT_TOOL_TERM, ACT_TOOL_START, ACT_TOOL_HOTBAR, ACT_TOOL_AUTOPWR, ACT_TOOL_EXT, ACT_TOOL_NO_TURBO, ACT_TOOL_UNSTICK
 };
 
 static const CtrlItem g_pagePower[] = {
@@ -6702,8 +6778,9 @@ static const CtrlItem g_pageSystem[] = {
     { L"2", L"Disable Vantage",  L"Admin", -1, ACT_VANTAGE_OFF },
     { L"3", L"Restore Vantage",  L"Admin", -1, ACT_VANTAGE_ON },
     { L"4", L"Restart as Admin", L"UAC",   -1, ACT_RESTART_ADMIN },
-    { L"5", L"Restart",          L"now",   -1, ACT_RESTART },
-    { L"6", L"Power off",        L"now",   -1, ACT_POWEROFF }
+    { L"5", L"Unstick Shift / Mods", L"keys", -1, ACT_UNSTICK_KEYS },
+    { L"6", L"Restart",          L"now",   -1, ACT_RESTART },
+    { L"7", L"Power off",        L"now",   -1, ACT_POWEROFF }
 };
 static const CtrlItem g_pageTools[] = {
     { L"1", L"Terminal Switcher",       L"", -1, ACT_TOOL_TERM },
@@ -6712,7 +6789,8 @@ static const CtrlItem g_pageTools[] = {
     { L"4", L"Auto AC/DC Power",        L"", -1, ACT_TOOL_AUTOPWR },
     { L"5", L"Bar Extensions",          L"", -1, ACT_TOOL_EXT },
     { L"6", L"Disable Turbo (AC 99%)",  L"", -1, ACT_TOOL_NO_TURBO },
-    { L"7", L"Brightness Boost (Gamma)",L"", -1, ACT_BRIGHT_BOOST }
+    { L"7", L"Brightness Boost (Gamma)",L"", -1, ACT_BRIGHT_BOOST },
+    { L"8", L"Auto-Unstick Shift/Mods", L"", -1, ACT_TOOL_UNSTICK }
 };
 
 static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
@@ -6720,8 +6798,8 @@ static const CtrlPage g_pages[CTRL_TAB_COUNT] = {
     { L"2", L"Fans",    L"Fans \u00B7 ThinkPad T480s", g_pageFans,    7 },
     { L"3", L"Display", L"Display & Appearance",       g_pageDisplay, 5 },
     { L"4", L"Apps",    L"Apps & Tools",               g_pageApps,   10 },
-    { L"5", L"System",  L"System & Services",          g_pageSystem,  6 },
-    { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   7 }
+    { L"5", L"System",  L"System & Services",          g_pageSystem,  7 },
+    { L"6", L"Tools",   L"Tools (Enable / Disable)",   g_pageTools,   8 }
 };
 
 static void RefreshControlStatus(void) {
@@ -6882,6 +6960,7 @@ static void RunControlAction(int act) {
         case ACT_PIN:         PinClipboardImage(); break;
         case ACT_BATTERY:     ToggleBatteryFlyout(); break;
         case ACT_RESTART_ADMIN:    RestartAsAdmin(); break;
+        case ACT_UNSTICK_KEYS:     UnstickModifierKeys(1); break;
         case ACT_PWR_SAVER:   SetPowerScheme(&GUID_SAVER); g_ctrlPowerScheme = 0; break;
         case ACT_PWR_BAL:     SetPowerScheme(&GUID_BALANCED); g_ctrlPowerScheme = 1; break;
         case ACT_PWR_HIGH:    SetPowerScheme(&GUID_HIGH_PERF); g_ctrlPowerScheme = 2; break;
@@ -6937,13 +7016,17 @@ static void RunControlAction(int act) {
         case ACT_TOOL_NO_TURBO:
             ApplyNoTurboAcState(!g_toolNoTurboAc);
             break;
+        case ACT_TOOL_UNSTICK:
+            g_toolAutoUnstick = !g_toolAutoUnstick;
+            if (g_toolAutoUnstick) UnstickModifierKeys(0);
+            break;
     }
 }
 
 static void SaveShellState(void);
 
 static int IsStickyCtrlAction(int act) {
-    return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_NO_TURBO) ||
+    return (act >= ACT_TOOL_TERM && act <= ACT_TOOL_UNSTICK) ||
            (act >= ACT_PWR_SAVER && act <= ACT_PWR_HIGH) ||
            (act >= ACT_FAN_BIOS && act <= ACT_FAN_MAX) ||
            (act == ACT_NIGHT) || (act == ACT_BRIGHT_BOOST);
@@ -7394,6 +7477,7 @@ static LRESULT CALLBACK ControlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         case ACT_TOOL_AUTOPWR: on = g_toolAutoPower; break;
                         case ACT_TOOL_EXT:     on = g_toolExtensions; break;
                         case ACT_TOOL_NO_TURBO: on = g_toolNoTurboAc; break;
+                        case ACT_TOOL_UNSTICK:  on = g_toolAutoUnstick; break;
                     }
                     int pw = Px(46);
                     RECT pill = { rr.right - Px(10) - pw, y + Px(7), rr.right - Px(10), y + rowH - Px(7) };
@@ -12255,6 +12339,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
             }
             else if (_wcsicmp(argv[i], L"--toggle-taskbar") == 0) {
                 ToggleTaskbarVisibility();
+                LocalFree(argv);
+                return 0;
+            }
+            else if (_wcsicmp(argv[i], L"--unstick-keys") == 0) {
+                UnstickModifierKeys(0);
                 LocalFree(argv);
                 return 0;
             }
