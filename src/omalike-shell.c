@@ -1186,7 +1186,9 @@ static BOOL CALLBACK EnumDispMonProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, 
             m->hasDdc = 1;
             m->ddcMin = mn;
             m->ddcMax = mx;
-            m->brightPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+            int ddcPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+            int swPct = GetSwBrightPct(m->devName);
+            m->brightPct = (ddcPct >= 100 && swPct > 100) ? swPct : ddcPct;
         } else {
             m->hasDdc = 0;
             m->brightPct = GetSwBrightPct(m->devName);
@@ -1461,7 +1463,9 @@ static void HandleHardwareBrightnessChange(int hwNow) {
                     mons[tIdx].hasDdc = 1;
                     mons[tIdx].ddcMin = mn;
                     mons[tIdx].ddcMax = mx;
-                    mons[tIdx].brightPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+                    int ddcPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+                    int swPct = GetSwBrightPct(mons[tIdx].devName);
+                    mons[tIdx].brightPct = (ddcPct >= 100 && swPct > 100) ? swPct : ddcPct;
                 }
                 int targetPct = mons[tIdx].brightPct + dir;
                 if (targetPct < 15) targetPct = 15;
