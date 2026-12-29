@@ -1346,12 +1346,37 @@ static void ShowMonitorBrightOsd(const wchar_t* label, int pct, HMONITOR hMon) {
     ShowOsdOnMonitor(hMon);
 }
 
+static int PickTargetMonitorForBrightness(const DispMonInfo* mons, int n, int contrary) {
+    if (n <= 0) return -1;
+    POINT pt = {0, 0};
+    HMONITOR hm = NULL;
+    if (GetCursorPos(&pt)) hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) {
+        HWND fg = GetForegroundWindow();
+        if (fg) hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    }
+    int curIdx = 0;
+    for (int i = 0; i < n; i++) {
+        if (mons[i].hMon == hm) { curIdx = i; break; }
+    }
+    if (!contrary || n == 1) return curIdx;
+    // Contrary display: internal <-> external (prefer primary external or internal)
+    if (mons[curIdx].isInternal) {
+        for (int i = 0; i < n; i++) if (!mons[i].isInternal && mons[i].isPrimary) return i;
+        for (int i = 0; i < n; i++) if (!mons[i].isInternal) return i;
+    } else {
+        for (int i = 0; i < n; i++) if (mons[i].isInternal) return i;
+        for (int i = 0; i < n; i++) if (i != curIdx && mons[i].isPrimary) return i;
+    }
+    return (curIdx + 1) % n;
+}
+
+static void SetSingleMonitorBrightness(DispMonInfo* m, int pct, int showOsd);
+static void RefreshDisplayPopupIfVisible(void);
+static DWORD g_lastExtBrightStepTick = 0;
+
 static void HandleHardwareBrightnessChange(int hwNow) {
     DWORD tickNow = GetTickCount();
-    if (hwNow == 99) {
-        g_lastHwBright = 99;
-        return;
-    }
     if (!g_hwBrightInited) {
         g_hwBrightInited = 1;
         g_lastHwBright = hwNow;
@@ -1360,6 +1385,49 @@ static void HandleHardwareBrightnessChange(int hwNow) {
             g_lastVividTick = tickNow;
             SetHardwareBrightnessPct(99);
         }
+        return;
+    }
+
+    // Ignore our own revert/park echo broadcasts
+    if (hwNow == g_lastHwBright) {
+        return;
+    }
+
+    // Route Fn+F5/F6 based on cursor monitor (Shift inverts to the contrary display)
+    int shiftHeld = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+    DispMonInfo mons[MAX_DISP_MONS];
+    int monCount = QueryDispMonitors(mons, MAX_DISP_MONS, 0);
+    if (monCount > 1) {
+        int tIdx = PickTargetMonitorForBrightness(mons, monCount, shiftHeld);
+        if (tIdx >= 0 && !mons[tIdx].isInternal) {
+            int dir = (hwNow > g_lastHwBright || hwNow >= 100) ? 10 : -10;
+            int restoreHw = g_lastHwBright;
+            if (restoreHw < 0 || restoreHw > 100) restoreHw = 99;
+            // Revert laptop backlight immediately so only the target external monitor changes
+            SetHardwareBrightnessPct(restoreHw);
+            g_hwSetCooldownUntil = tickNow + 100;
+            if ((tickNow - g_lastExtBrightStepTick) >= 55) {
+                g_lastExtBrightStepTick = tickNow;
+                // Probe DDC lazily on the target external monitor before stepping
+                DWORD mn = 0, cur = 100, mx = 100;
+                if (DdcGetBrightness(mons[tIdx].hMon, &mn, &cur, &mx)) {
+                    mons[tIdx].hasDdc = 1;
+                    mons[tIdx].ddcMin = mn;
+                    mons[tIdx].ddcMax = mx;
+                    mons[tIdx].brightPct = (mx > mn) ? (int)(((cur - mn) * 100 + (mx - mn) / 2) / (mx - mn)) : 100;
+                }
+                int targetPct = mons[tIdx].brightPct + dir;
+                if (targetPct < 15) targetPct = 15;
+                if (targetPct > 200) targetPct = 200;
+                SetSingleMonitorBrightness(&mons[tIdx], targetPct, 1);
+                RefreshDisplayPopupIfVisible();
+            }
+            return;
+        }
+    }
+
+    if (hwNow == 99) {
+        g_lastHwBright = 99;
         return;
     }
     if (hwNow >= 100) {
@@ -1453,9 +1521,10 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                         return 1;
                     }
                 } else if (winHeld && ctrlHeld && !altHeld && (vk == VK_UP || vk == VK_DOWN)) {
+                    int shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                     g_winNumFired = 1;
                     if (g_hwndBar) {
-                        PostMessageW(g_hwndBar, WM_APP_VIVID_STEP, (WPARAM)(vk == VK_UP ? 1 : -1), 0);
+                        PostMessageW(g_hwndBar, WM_APP_VIVID_STEP, (WPARAM)(vk == VK_UP ? 1 : -1), (LPARAM)shiftHeld);
                     }
                     return 1;
                 }
@@ -1518,21 +1587,10 @@ static void SetSingleMonitorBrightness(DispMonInfo* m, int pct, int showOsd) {
     }
 }
 
-static void AdjustBrightness(int delta) {
-    POINT pt = {0, 0};
-    HMONITOR hm = NULL;
-    if (GetCursorPos(&pt)) hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    if (!hm) {
-        HWND fg = GetForegroundWindow();
-        if (fg) hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    }
+static void AdjustBrightnessEx(int delta, int contrary) {
     DispMonInfo mons[MAX_DISP_MONS];
     int n = QueryDispMonitors(mons, MAX_DISP_MONS, 1);
-    int idx = -1;
-    for (int i = 0; i < n; i++) {
-        if (mons[i].hMon == hm) { idx = i; break; }
-    }
-    if (idx < 0 && n > 0) idx = 0;
+    int idx = PickTargetMonitorForBrightness(mons, n, contrary);
     if (idx >= 0) {
         DispMonInfo* m = &mons[idx];
         if (m->isInternal) {
@@ -1565,6 +1623,10 @@ static void AdjustBrightness(int delta) {
     if (target < 5) target = 5;
     if (target > 100) target = 100;
     SetHardwareBrightnessPct(target);
+}
+
+static void AdjustBrightness(int delta) {
+    AdjustBrightnessEx(delta, 0);
 }
 
 // Native Windows 10/11 Night Light toggle via CloudStore registry binary value
@@ -6374,7 +6436,8 @@ static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_VIVID_STEP: {
             int dir = (int)wp;
-            AdjustBrightness(dir > 0 ? 10 : -10);
+            int contrary = (int)lp;
+            AdjustBrightnessEx(dir > 0 ? 10 : -10, contrary);
             RefreshDisplayPopupIfVisible();
             return 0;
         }
